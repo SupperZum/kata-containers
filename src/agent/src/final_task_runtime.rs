@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+use tokio::time::Instant;
+
 const IO_BYTES: usize = 32768;
 const START_TIME: Duration = Duration::from_secs(5);
 
@@ -26,6 +28,37 @@ const START_TIME: Duration = Duration::from_secs(5);
 mod gcp_task_spec;
 #[cfg(feature = "gcp-proof-startup")]
 pub(crate) use gcp_task_spec::verified_protocol_spec;
+
+#[cfg(feature = "gcp-proof-startup")]
+pub(crate) fn gcp_start_deadline(timeout_nano: i64) -> Instant {
+    let budget = if timeout_nano > 0 {
+        START_TIME.min(Duration::from_nanos(timeout_nano as u64))
+    } else {
+        START_TIME
+    };
+    Instant::now() + budget
+}
+
+pub(crate) async fn start_attempt(
+    attempt: &Attempt,
+    deadline: Option<Instant>,
+    release: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let cancel = scopeguard::guard(attempt, |attempt| attempt.cancel());
+    let arm_time = deadline.map_or(START_TIME, |end| {
+        end.saturating_duration_since(Instant::now())
+    });
+    attempt.wait_armed(arm_time).await?;
+    if let Some(end) = deadline {
+        ensure!(Instant::now() < end, "final task release deadline");
+    }
+    release()?;
+    attempt
+        .wait_captured(deadline.unwrap_or_else(|| Instant::now() + START_TIME))
+        .await?;
+    scopeguard::ScopeGuard::into_inner(cancel);
+    Ok(())
+}
 
 struct TaskIo {
     stdin: Option<OwnedFd>,
@@ -299,6 +332,14 @@ impl FinalTaskRuntime {
     }
 
     pub async fn start(&self, cid: &str, _observer: &Observer) -> Result<()> {
+        self.start_with_deadline(cid, None).await
+    }
+
+    pub(crate) async fn start_with_deadline(
+        &self,
+        cid: &str,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         let (attempt, mut release) = {
             let mut registry = self
                 .inner
@@ -317,14 +358,9 @@ impl FinalTaskRuntime {
                     .ok_or_else(|| anyhow!("final task already released"))?,
             )
         };
-        let cancel = scopeguard::guard(attempt.clone(), |attempt| attempt.cancel());
-        attempt.wait_armed(START_TIME).await?;
-        release.release()?;
-        attempt.wait_captured(START_TIME).await?;
-        scopeguard::ScopeGuard::into_inner(cancel);
-        Ok(())
+        start_attempt(&attempt, deadline, || release.release()).await
     }
-    fn attempt(&self, cid: &str) -> Result<Arc<Attempt>> {
+    pub(crate) fn attempt(&self, cid: &str) -> Result<Arc<Attempt>> {
         let registry = self
             .inner
             .state
@@ -538,7 +574,13 @@ impl FinalTaskRuntime {
     pub fn read_stderr(&self, cid: &str, maximum: usize) -> Result<Vec<u8>> {
         self.read_output(cid, maximum, true)
     }
-    fn read_output(&self, cid: &str, maximum: usize, error: bool) -> Result<Vec<u8>> {
+    fn with_output<T>(
+        &self,
+        cid: &str,
+        maximum: usize,
+        stderr: bool,
+        use_fd: impl FnOnce(&OwnedFd) -> std::io::Result<T>,
+    ) -> Result<T> {
         ensure!(maximum > 0 && maximum <= IO_BYTES, "final task read budget");
         let registry = self
             .inner
@@ -548,22 +590,49 @@ impl FinalTaskRuntime {
         let Some(State::Active(task)) = registry.tasks.get(cid) else {
             bail!("final task not active");
         };
-        let fd = if error {
+        let fd = if stderr {
             &task.io.stderr
         } else {
             &task.io.stdout
         };
-        let mut bytes = vec![0; maximum];
-        let count = unsafe { libc::read(fd.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
-        if count < 0 {
-            let error = std::io::Error::last_os_error();
-            if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
-                return Ok(Vec::new());
+        Ok(use_fd(fd)?)
+    }
+    fn read_output(&self, cid: &str, maximum: usize, stderr: bool) -> Result<Vec<u8>> {
+        self.with_output(cid, maximum, stderr, |fd| match read_pipe(fd, maximum) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(Vec::new())
             }
-            return Err(error.into());
+            result => result,
+        })
+    }
+    #[cfg(feature = "gcp-proof-startup")]
+    pub(crate) async fn poll_stream(
+        &self,
+        cid: &str,
+        maximum: usize,
+        stderr: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let fd = self.with_output(cid, maximum, stderr, OwnedFd::try_clone)?;
+        loop {
+            match read_pipe(&fd, maximum) {
+                Ok(data) => return Ok(Some(data)),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(err) => return Err(err.into()),
+            }
         }
-        bytes.truncate(count as usize);
-        Ok(bytes)
+        // A gateway reader can disappear while waiting. Leave newly arrived
+        // bytes in the pipe until the caller issues another read.
+        let pipe = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)?;
+        if let Ok(ready) = tokio::time::timeout(Duration::from_secs(1), pipe.readable()).await {
+            drop(ready?);
+        }
+        Ok(None)
     }
     pub fn write_stdin(&self, cid: &str, data: &[u8]) -> Result<usize> {
         ensure!(data.len() <= IO_BYTES, "final task input budget");
@@ -600,6 +669,16 @@ impl FinalTaskRuntime {
     }
 }
 
+fn read_pipe(fd: &OwnedFd, maximum: usize) -> std::io::Result<Vec<u8>> {
+    let mut data = vec![0; maximum];
+    let count = unsafe { libc::read(fd.as_raw_fd(), data.as_mut_ptr().cast(), data.len()) };
+    if count < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    data.truncate(count as usize);
+    Ok(data)
+}
+
 fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [-1; 2];
     ensure!(
@@ -616,9 +695,62 @@ fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     Ok((read, write))
 }
 
+#[cfg(all(test, feature = "gcp-proof-startup"))]
+impl FinalTaskRuntime {
+    pub(crate) fn output_fixture(cid: &str) -> (Self, tokio::process::ChildStdin) {
+        let (stdout, output) = pipe().unwrap();
+        let (stderr, error) = pipe().unwrap();
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "read line && echo late-stdout && echo late-stderr >&2",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(output)
+            .stderr(error)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let runtime = Self::new(1).unwrap();
+        runtime.inner.state.lock().unwrap().tasks.insert(
+            cid.into(),
+            State::Active(Running {
+                attempt: Arc::new(Attempt::output_fixture(cid, child)),
+                release: None,
+                starting: false,
+                io: TaskIo {
+                    stdin: None,
+                    stdout,
+                    stderr,
+                },
+            }),
+        );
+        (runtime, input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gcp-proof-startup")]
+    #[tokio::test]
+    async fn ready_arm_at_expired_start_deadline_never_releases() {
+        let (runtime, _input) = FinalTaskRuntime::output_fixture("app");
+        let attempt = runtime.attempt("app").unwrap();
+        attempt.arm_fixture();
+        let result = start_attempt(&attempt, Some(Instant::now()), || {
+            panic!("expired Start released the gate")
+        })
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "final task release deadline"
+        );
+        assert_eq!(runtime.wait("app").await.unwrap(), 128 + libc::SIGKILL);
+        assert!(runtime.record("app").unwrap().is_none());
+    }
+
     #[test]
     fn absent_trusted_lease_and_invalid_capacity_never_spawn() {
         assert!(FinalTaskRuntime::new(0).is_err());

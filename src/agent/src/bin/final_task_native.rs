@@ -25,7 +25,7 @@ pub mod rootfs_custody;
 compile_error!("select exactly one native protected-export profile");
 use anyhow::{bail, ensure, Context, Result};
 use custody_fixture_config::{FixtureMode, FixtureReceiverWire, TaskCase, FIXTURE_CONFIG_BYTES};
-use exec_observer::Observer;
+use exec_observer::{NativeFailure, Observer};
 use execution_proof_handoff::{
     execution::ExecutionRecord,
     startup::{ExpectedStartup, Role, StartupBoundChannel},
@@ -239,6 +239,29 @@ async fn run(control: &mut Option<PathBuf>) -> Result<serde_json::Value> {
             "unexpected rejection: {error:#}"
         );
         ensure!(tasks.record(CONTAINER)?.is_none(), "record without a task");
+    } else if case == TaskCase::RegistrationRejected {
+        observer.fail_once(NativeFailure::Registration);
+        let create = || tasks.create(CONTAINER, &actual_spec, &process, &observer);
+        let error = create().expect_err("registration unexpectedly succeeded");
+        ensure!(
+            error.to_string() == "final task registration failed closed",
+            "{error}"
+        );
+        let code = tasks.wait(CONTAINER).await?;
+        let snapshot = tasks.snapshot(CONTAINER)?;
+        ensure!(
+            snapshot.terminal && snapshot.cleaned && !snapshot.observed,
+            "child cleanup"
+        );
+        ensure!(code == 128 + libc::SIGKILL, "registration failure exit");
+        ensure!(factory.active() == 0, "custody permit after terminal wait");
+        exit_code = Some(code);
+        tasks.remove(CONTAINER).await?;
+        ensure!(create().is_err(), "Create reused the failed registration");
+        ensure!(
+            tasks.record(CONTAINER)?.is_none(),
+            "record for failed registration"
+        );
     } else {
         let identity = tasks.create(CONTAINER, &actual_spec, &process, &observer)?;
         ensure!(
@@ -258,7 +281,7 @@ async fn run(control: &mut Option<PathBuf>) -> Result<serde_json::Value> {
                 "record for cancelled gated child"
             );
         } else if case == TaskCase::CaptureRejected {
-            observer.fail_next_capture();
+            observer.fail_once(NativeFailure::Capture);
             ensure!(
                 tasks.start(CONTAINER, &observer).await.is_err(),
                 "rejected capture permitted start success"
@@ -303,6 +326,9 @@ async fn run(control: &mut Option<PathBuf>) -> Result<serde_json::Value> {
                     tasks.record(CONTAINER)?.is_none(),
                     "R before actual kernel exec"
                 );
+            }
+            if case == TaskCase::DetachFailed {
+                observer.fail_once(NativeFailure::Detach);
             }
             tasks.start(CONTAINER, &observer).await?;
             let snapshot = tasks.snapshot(CONTAINER)?;
@@ -350,6 +376,12 @@ async fn run(control: &mut Option<PathBuf>) -> Result<serde_json::Value> {
             marker_seen = stdout == b"ONB17_APP_RAN\n";
             if case == TaskCase::Positive {
                 ensure!(code == 0 && marker_seen, "positive application outcome");
+            } else if case == TaskCase::DetachFailed {
+                ensure!(
+                    code == 128 + libc::SIGKILL && !marker_seen,
+                    "failed DETACH outcome"
+                );
+                failed_after_exec = true;
             } else {
                 ensure!(
                     code == 128 + libc::SIGSEGV && !marker_seen,

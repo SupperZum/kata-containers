@@ -38,9 +38,14 @@ protobuf to its retained candidate and uses the original OCI spec to create the
 task. This preserves fields omitted by the protobuf representation. The
 ordinary CRI shim is outside this profile.
 
+The GCP sandbox gateway and proof service each accept up to two concurrent
+`WaitProcess` calls within their overall 32-RPC limit. Additional waits return
+`RESOURCE_EXHAUSTED`, so waits alone cannot exhaust capacity for task cleanup.
+
 The controller waits for exit while draining stdout and stderr concurrently.
-Before exit, an empty read can indicate temporary lack of data. The first empty
-read issued after the wait response ends that stream. Each stream is capped at
+The GCP agent waits for pipe data and returns an empty response at EOF. For
+compatibility with older agents, the controller finishes a stream on the first
+empty read issued after the wait response. Each stream is capped at
 32 KiB and sets its `may_have_more` flag when the cap is reached. A task that
 blocks while writing additional output can reach the RPC deadline.
 

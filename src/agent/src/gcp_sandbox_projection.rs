@@ -955,6 +955,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gateway_rejects_alternate_argv_or_cwd_after_spec_validation() {
+        for (field, value) in [
+            ("args", serde_json::json!(["/app", "extra"])),
+            ("cwd", serde_json::json!("/work")),
+        ] {
+            let mut spec: serde_json::Value = serde_json::from_slice(SIGNED_SPEC).unwrap();
+            spec["process"][field] = value;
+            let candidate = bound(&serde_json::to_vec(&spec).unwrap());
+            let error = project_minimal(&host_request(), CID, IMAGE, &candidate).unwrap_err();
+            assert_eq!(error.to_string(), "GCP sandbox application profile rejected");
+        }
+    }
+
+    #[test]
     fn stock_wire_yields_exact_protected_task() {
         let candidate = candidate();
         let projected = project_minimal(&host_request(), CID, IMAGE, &candidate).unwrap();

@@ -2,7 +2,7 @@
 //! Authenticate the immutable guest artifacts and signed attempt before
 //! accepting the preparation role's private channel.
 use crate::{
-    exec_observer::Observer,
+    exec_observer::{Observer, SHUTDOWN_GRACE},
     final_task_runtime::FinalTaskRuntime,
     gcp_protected_export::GcpExportConfig,
     rootfs_custody::{ReceiverFactory, ReceiverLimits, ReceiverProgress},
@@ -17,7 +17,10 @@ use execution_proof_handoff::{
 };
 use image_rs::preparation::{
     erofs_mount::{ErofsMountLimits, MountedViewLimits},
-    launch_spec::{BoundEffectiveSpec, EffectiveSpecLimits, EffectiveSpecPolicy},
+    launch_spec::{
+        BoundEffectiveSpec, EffectiveSpecPolicy, GCP_PATH_BYTES, GCP_PATH_COMPONENTS,
+        GCP_SPEC_LIMITS,
+    },
     received_view::ReceivedViewLimits,
     static_elf::StaticElfLimits,
 };
@@ -25,10 +28,6 @@ use std::{
     ffi::OsString,
     fs::File,
     os::{fd::AsFd, unix::fs::MetadataExt},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -48,8 +47,10 @@ pub(super) fn entrypoint() -> Result<()> {
         "Kata proof role requires its preparation owner"
     );
     // C/D fixed paths, readonly EROFS and all actual leaves are checked here.
-    // The inherited capsule hint selects only an owned sealed-public FD.
-    let loaded = startup::load(Role::Kata).context("authenticate immutable role closure")?;
+    // SAFETY: this single-threaded role entrypoint takes the unique capsule
+    // descriptor reserved by spawn_role before anything can reassign it.
+    let loaded =
+        unsafe { startup::load(Role::Kata) }.context("authenticate immutable role closure")?;
     ensure!(
         loaded.artifacts().config().rpc_policy_sha384
             == hash(startup::rpc_policy_bytes(loaded.sandbox_gateway_enabled())),
@@ -128,8 +129,8 @@ fn receiver_limits() -> ReceiverLimits {
                 view: MountedViewLimits {
                     inodes: IMAGE_INODES,
                     live_file_bytes: IMAGE_BYTES,
-                    path_bytes: 256,
-                    path_components: 32,
+                    path_bytes: GCP_PATH_BYTES,
+                    path_components: GCP_PATH_COMPONENTS,
                     directory_entry_bytes: 4 << 20,
                 },
                 backing_bytes: IMAGE_BYTES,
@@ -147,19 +148,6 @@ fn receiver_limits() -> ReceiverLimits {
         wall_time: RECEIVER_TIME,
     }
 }
-fn spec_limits() -> EffectiveSpecLimits {
-    EffectiveSpecLimits {
-        spec_bytes: 256 << 10,
-        args: 32,
-        env: 64,
-        string_bytes: 4096,
-        total_string_bytes: 64 << 10,
-        path_bytes: 256,
-        path_components: 32,
-        syscalls: 32,
-        json_depth: 16,
-    }
-}
 
 pub(super) fn parse_effective_spec(bytes: &[u8], sha384: &str) -> Result<BoundEffectiveSpec> {
     BoundEffectiveSpec::parse(
@@ -173,7 +161,7 @@ pub(super) fn parse_effective_spec(bytes: &[u8], sha384: &str) -> Result<BoundEf
                 .map(|name| (*name).into())
                 .collect(),
         },
-        spec_limits(),
+        GCP_SPEC_LIMITS,
     )
     .context("validate signed effective spec")
 }
@@ -234,38 +222,32 @@ async fn run(loaded: LoadedRole, channel: StartupBoundChannel) -> Result<()> {
     )?;
     tasks.stage(&cid, lease)?;
     let mut observer = OwnedObserver::new()?;
-    let result = serve(
-        &loaded,
-        &tasks,
-        &observer.observer,
-        &cid,
-        &mut channel,
-        deadline,
-    )
-    .await;
+    let result = serve(&loaded, &tasks, &observer, &cid, &mut channel, deadline).await;
     // Stop new requests before task cleanup. Existing calls select only the
     // one runtime tombstone; no additional lease can enter through RPC.
-    let cleanup = tasks.remove(&cid).await;
+    let deadline = observer.begin_shutdown();
+    let cleanup = tokio::time::timeout_at(deadline.into(), tasks.remove(&cid)).await;
     observer.finish()?;
     drop(tasks);
     let export_cleanup = export_owner.shutdown();
     ensure!(factory.active() == 0, "receiver lease cleanup incomplete");
     result?;
-    cleanup?;
+    cleanup.context("task removal missed observer shutdown deadline")??;
     export_cleanup?;
     Ok(())
 }
 async fn serve(
     loaded: &LoadedRole,
     tasks: &FinalTaskRuntime,
-    observer: &Observer,
+    observer: &OwnedObserver,
     cid: &str,
     channel: &mut StartupBoundChannel,
     deadline: Instant,
 ) -> Result<()> {
     let socket_parent = private_socket_parent(KATA_SOCKET)?;
     let address = format!("unix://{KATA_SOCKET}");
-    let mut server = crate::gcp_rpc::start_gcp_proof(&address, observer.clone(), tasks.clone())?;
+    let mut server =
+        crate::gcp_rpc::start_gcp_proof(&address, observer.observer.clone(), tasks.clone())?;
     let mode = if loaded.sandbox_gateway_enabled() {
         0o600
     } else {
@@ -275,13 +257,17 @@ async fn serve(
     private_socket_permissions(&socket_parent, name, mode)?;
     server.start().await?;
     let result = publish_until_stop(loaded, tasks, cid, channel, deadline).await;
-    server.stop_listen().await;
-    // Resolve active WaitProcess/Start requests before disconnect waits for them.
-    let remove = tasks.remove(cid).await;
-    let shutdown = server.shutdown().await;
+    let deadline = observer.begin_shutdown().into();
+    let cleanup = tokio::time::timeout_at(deadline, async {
+        server.stop_listen().await;
+        // Release in-flight WaitProcess/Start calls before waiting for disconnect.
+        tasks.remove(cid).await
+    })
+    .await;
+    let shutdown = tokio::time::timeout_at(deadline, server.shutdown()).await;
     result?;
-    remove?;
-    shutdown?;
+    cleanup.context("GCP task cleanup missed observer shutdown deadline")??;
+    shutdown.context("GCP RPC shutdown deadline")??;
     Ok(())
 }
 pub(super) fn private_socket_parent(path: &str) -> Result<File> {
@@ -416,14 +402,17 @@ async fn publish_until_stop(
                     send(channel, &publication, Some(&file), deadline).await?;
                     published = true;
                 }
-                ExportStatus::Exhausted(_) | ExportStatus::Stopped => {
-                    send(
-                        channel,
-                        &Publication::control(PublicationKind::Unproven)?,
-                        None,
-                        deadline,
-                    )
-                    .await?;
+                status @ (ExportStatus::Exhausted(_) | ExportStatus::Stopped) => {
+                    let kind = match status {
+                        ExportStatus::Exhausted(
+                            crate::protected_export::ExportError::ReportCleanup(error),
+                        ) => {
+                            let code = startup::ReportCleanupCode::from_class(error.public_class())?;
+                            PublicationKind::ReportCleanup(code)
+                        }
+                        _ => PublicationKind::Unproven,
+                    };
+                    send(channel, &Publication::control(kind)?, None, deadline).await?;
                     published = true;
                 }
                 ExportStatus::Pending { .. } => (),
@@ -451,25 +440,30 @@ struct OwnedObserver {
     observer: Observer,
     owner: Option<JoinHandle<Result<()>>>,
     reaper: Option<JoinHandle<Result<()>>>,
-    stop: Arc<AtomicBool>,
 }
 impl OwnedObserver {
     fn new() -> Result<Self> {
         let (observer, owner) = Observer::start(4)?;
-        let stop = Arc::new(AtomicBool::new(false));
         let observed = observer.clone();
-        let stopping = stop.clone();
         let reaper = thread::Builder::new()
             .name("gcp-proof-reaper".into())
-            .spawn(move || {
-                while !stopping.load(Ordering::Acquire) || observed.active_tasks()? != 0 {
-                    {
-                        let _gate = observed.wait_guard()?;
-                        while observed.poll_kernel_wait()?.is_some() {}
+            .spawn(move || loop {
+                let idle = {
+                    let _gate = observed.wait_guard()?;
+                    if let Some(deadline) = observed.gcp_shutdown_deadline() {
+                        if observed.active_tasks()? == 0 {
+                            return Ok(());
+                        }
+                        ensure!(
+                            Instant::now() < deadline,
+                            "reaper shutdown timed out waiting for terminal status"
+                        );
                     }
+                    observed.poll_kernel_wait()?.is_none()
+                };
+                if idle {
                     thread::sleep(POLL);
                 }
-                Ok(())
             });
         let reaper = match reaper {
             Ok(reaper) => reaper,
@@ -483,28 +477,39 @@ impl OwnedObserver {
             observer,
             owner: Some(owner),
             reaper: Some(reaper),
-            stop,
         })
     }
+    fn begin_shutdown(&self) -> Instant {
+        self.observer
+            .begin_gcp_shutdown(Instant::now() + SHUTDOWN_GRACE)
+    }
     fn finish(&mut self) -> Result<()> {
-        self.observer.shutdown();
-        self.stop.store(true, Ordering::Release);
-        let reaper = self
-            .reaper
-            .take()
-            .map(|owner| owner.join().map_err(|_| anyhow!("reaper owner failed")));
-        let observer = self
-            .owner
-            .take()
-            .map(|owner| owner.join().map_err(|_| anyhow!("observer owner failed")));
-        // Take and join both owners even when one panicked or returned failure.
-        if let Some(result) = reaper {
-            result??;
+        // Allow a worker in its 20 ms receive/poll cycle to report its drain result.
+        const JOIN_GRACE: Duration = Duration::from_millis(100);
+        let join_deadline = self.begin_shutdown() + JOIN_GRACE;
+        while [&self.owner, &self.reaper]
+            .iter()
+            .any(|worker| worker.as_ref().is_some_and(|handle| !handle.is_finished()))
+            && Instant::now() < join_deadline
+        {
+            thread::sleep(POLL);
         }
-        if let Some(result) = observer {
-            result??;
+        let owner = Self::join_finished(&mut self.owner, "observer");
+        let reaper = Self::join_finished(&mut self.reaper, "reaper");
+        owner.and(reaper)
+    }
+    fn join_finished(worker: &mut Option<JoinHandle<Result<()>>>, name: &str) -> Result<()> {
+        if let Some(handle) = worker {
+            ensure!(
+                handle.is_finished(),
+                "{name} thread missed shutdown deadline"
+            );
         }
-        ensure!(self.observer.active_tasks()? == 0, "observer tasks remain");
+        if let Some(handle) = worker.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow!("{name} thread panicked"))??;
+        }
         Ok(())
     }
 }
@@ -518,6 +523,22 @@ impl Drop for OwnedObserver {
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "driven by the CDH signed candidate boundary test via KATA_GCP_SPEC_TEST"]
+    fn replay_signed_candidate_boundaries() {
+        let cases: Vec<(String, String, bool)> =
+            serde_json::from_reader(std::io::stdin().lock()).unwrap();
+        assert!(!cases.is_empty());
+        for (raw, digest, expected) in cases {
+            let spec = parse_effective_spec(raw.as_bytes(), &digest);
+            assert_eq!(spec.is_ok(), expected);
+            if let Ok(spec) = spec {
+                assert_eq!(spec.raw_bytes(), raw.as_bytes());
+                assert!(parse_effective_spec(format!("{raw} ").as_bytes(), &digest).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn role_arguments_cannot_select_config_paths_or_runtime_mode() {
         assert!(validate_arguments([OsString::from("kata-agent")]).is_ok());
         assert!(validate_arguments([
@@ -528,6 +549,82 @@ mod tests {
         .is_err());
         assert!(validate_arguments(std::iter::empty()).is_err());
     }
+    #[tokio::test]
+    async fn private_observer_terminal_drain() {
+        // The role owns waitpid(-1). Give it its own process so it cannot reap
+        // another parallel test's children. A watchdog also catches a stuck join.
+        const CHILD: &str = "KATA_TEST_PRIVATE_REAPER";
+        if std::env::var_os(CHILD).is_none() {
+            let mut worker = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "gcp_startup::tests::private_observer_terminal_drain",
+                ])
+                .env(CHILD, "1")
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            let status =
+                tokio::time::timeout(SHUTDOWN_GRACE + Duration::from_secs(4), worker.wait())
+                    .await
+                    .expect("private observer shutdown hung")
+                    .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        for with_status in [true, false] {
+            let mut role = OwnedObserver::new().unwrap();
+            let observed = role.observer.clone();
+            let gate = observed.wait_guard().unwrap();
+            let mut child = std::process::Command::new("sleep")
+                .arg("10")
+                .spawn()
+                .unwrap();
+            let attempt = observed.register_shutdown_fixture(child.id() as i32);
+            if !with_status {
+                child.kill().unwrap();
+                child.wait().unwrap(); // Consume the status before releasing the reaper.
+            }
+            let deadline = role.begin_shutdown();
+            drop(gate);
+            let result = role.finish();
+            if with_status {
+                result.unwrap();
+                assert!(Instant::now() < deadline);
+                assert!(attempt.snapshot().cleaned);
+                assert_eq!(attempt.wait_cleaned().await.unwrap(), 128 + libc::SIGKILL);
+                assert_eq!(observed.active_tasks().unwrap(), 0);
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("terminal drain timed out"));
+                assert!(Instant::now() >= deadline);
+                assert!(Instant::now() < deadline + Duration::from_secs(1));
+                assert!(!attempt.snapshot().terminal && !attempt.snapshot().cleaned);
+                assert_eq!(observed.active_tasks().unwrap(), 1);
+            }
+            assert!(role.owner.is_none() && role.reaper.is_none());
+        }
+
+        // A stuck wait-gate holder must not turn either join into an unbounded wait.
+        let mut role = OwnedObserver::new().unwrap();
+        let observed = role.observer.clone();
+        let gate = observed.wait_guard().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        observed.begin_gcp_shutdown(deadline);
+        let error = role.finish().unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("thread missed shutdown deadline"));
+        assert_eq!(role.begin_shutdown(), deadline);
+        assert!(Instant::now() < deadline + Duration::from_secs(1));
+        drop(gate);
+        role.owner.take().unwrap().join().unwrap().unwrap();
+        role.reaper.take().unwrap().join().unwrap().unwrap();
+    }
+
     #[test]
     fn private_observer_owner_stops_and_joins_without_task_state() {
         let mut owner = OwnedObserver::new().unwrap();

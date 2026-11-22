@@ -14,7 +14,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskIdentity {
@@ -156,25 +156,24 @@ impl Entry {
         }
     }
 
-    fn fail_and_kill(&self, failure: Failure) {
-        self.state.send_modify(|s| {
+    fn mark_failed_if_pending(&self, failure: Failure) -> bool {
+        self.state.send_if_modified(|s| {
             if self.needs_capture(s) && !s.terminal && s.failure.is_none() {
                 s.failure = Some(failure);
+                true
+            } else {
+                false
             }
-        });
+        })
+    }
+
+    fn fail_and_kill(&self, failure: Failure) {
+        self.mark_failed_if_pending(failure);
         self.kill();
     }
 
     fn cancel_unobserved(&self) {
-        // Serialize cancellation with observation: dropping a successful RPC never kills it.
-        let mut cancel = false;
-        self.state.send_modify(|s| {
-            if self.needs_capture(s) && !s.terminal {
-                s.failure.get_or_insert(Failure::Cancelled);
-                cancel = true;
-            }
-        });
-        if cancel {
+        if self.mark_failed_if_pending(Failure::Cancelled) {
             self.kill();
         }
     }
@@ -193,19 +192,39 @@ struct Registry {
     generations: HashMap<String, u64>,
 }
 
+#[cfg(feature = "final-task-native")]
+#[repr(u8)]
+#[derive(Clone, Copy)]
+pub enum NativeFailure {
+    Capture = 1,
+    Registration,
+    Detach,
+}
+
 struct Shared {
     registry: Mutex<Registry>,
     // Taken around SEIZE and around the sole reaper's nonblocking wait + routing.
     wait_gate: Mutex<()>,
     commands: SyncSender<Command>,
     stopping: AtomicBool,
+    #[cfg(feature = "gcp-proof-startup")]
+    gcp_shutdown_deadline: std::sync::OnceLock<Instant>,
     capacity: usize,
     #[cfg(feature = "final-task")]
     retired_proof: Mutex<Vec<Arc<Entry>>>,
     #[cfg(feature = "final-task-native")]
     capture_barrier: Mutex<Option<(SyncSender<()>, Receiver<()>)>>,
     #[cfg(feature = "final-task-native")]
-    fail_capture: AtomicBool,
+    native_failure: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(feature = "final-task-native")]
+impl Shared {
+    fn take_native_failure(&self, failure: NativeFailure) -> bool {
+        self.native_failure
+            .compare_exchange(failure as u8, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 #[derive(Clone)]
@@ -232,13 +251,15 @@ impl Observer {
             wait_gate: Mutex::new(()),
             commands,
             stopping: AtomicBool::new(false),
+            #[cfg(feature = "gcp-proof-startup")]
+            gcp_shutdown_deadline: Default::default(),
             capacity,
             #[cfg(feature = "final-task")]
             retired_proof: Mutex::new(Vec::new()),
             #[cfg(feature = "final-task-native")]
             capture_barrier: Mutex::new(None),
             #[cfg(feature = "final-task-native")]
-            fail_capture: AtomicBool::new(false),
+            native_failure: Default::default(),
         });
         let owner_shared = shared.clone();
         let owner = thread::Builder::new()
@@ -421,6 +442,30 @@ impl Observer {
         let _ = self.shared.commands.try_send(Command::Wake);
     }
 
+    #[cfg(feature = "gcp-proof-startup")]
+    pub(crate) fn begin_gcp_shutdown(&self, deadline: Instant) -> Instant {
+        let deadline = *self.shared.gcp_shutdown_deadline.get_or_init(|| deadline);
+        self.shutdown();
+        deadline
+    }
+
+    #[cfg(feature = "gcp-proof-startup")]
+    pub(crate) fn gcp_shutdown_deadline(&self) -> Option<Instant> {
+        self.shared.gcp_shutdown_deadline.get().copied()
+    }
+
+    #[cfg(all(test, feature = "gcp-proof-startup"))]
+    pub(crate) fn register_shutdown_fixture(&self, pid: i32) -> Attempt {
+        let attempt = Attempt::child_fixture("shutdown", pid);
+        self.shared
+            .registry
+            .lock()
+            .unwrap()
+            .active
+            .insert(pid, attempt.entry.clone());
+        attempt
+    }
+
     pub fn active_tasks(&self) -> Result<usize> {
         Ok(self
             .shared
@@ -469,6 +514,12 @@ impl Observer {
         start_ticks: u64,
         pidfd: OwnedFd,
     ) -> Attempt {
+        #[cfg(feature = "final-task-native")]
+        let start_ticks = if self.shared.take_native_failure(NativeFailure::Registration) {
+            0
+        } else {
+            start_ticks
+        };
         let (owner, failed) = match plan.bind(task.clone(), start_ticks) {
             Ok(bound) => (ProofOwner::Bound(Box::new(bound)), false),
             Err(error) => (
@@ -525,8 +576,10 @@ impl Observer {
     }
 
     #[cfg(feature = "final-task-native")]
-    pub fn fail_next_capture(&self) {
-        self.shared.fail_capture.store(true, Ordering::Release);
+    pub fn fail_once(&self, failure: NativeFailure) {
+        self.shared
+            .native_failure
+            .store(failure as u8, Ordering::Release);
     }
 }
 
@@ -561,6 +614,15 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
         #[cfg(feature = "protected-export")]
         export,
     });
+    commit_capture(entry, &mut state, record)
+}
+
+#[cfg(feature = "final-task")]
+fn commit_capture(
+    entry: &Entry,
+    state: &mut ProofState,
+    record: Arc<CapturedRecord>,
+) -> Result<()> {
     let mut committed = false;
     entry.state.send_modify(|snapshot| {
         if snapshot.armed && snapshot.observed && !snapshot.terminal && snapshot.failure.is_none() {
@@ -578,8 +640,62 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
 }
 
 impl Attempt {
+    #[cfg(all(test, feature = "gcp-proof-startup"))]
+    fn child_fixture(cid: &str, pid: i32) -> Self {
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0);
+        let entry = Arc::new(Entry {
+            task: TaskIdentity {
+                container_id: cid.into(),
+                generation: 1,
+                pid,
+            },
+            pidfd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
+            state: watch::channel(Snapshot::default()).0,
+            proof: Some(Mutex::new(ProofState {
+                owner: None,
+                record: None,
+            })),
+            exit_code: Mutex::new(None),
+        });
+        Self { entry }
+    }
+
+    // An ordinary local child supplies real pipe EOF and pidfd-based Remove.
+    // This fixture exercises I/O independently of protected launch admission.
+    #[cfg(all(test, feature = "gcp-proof-startup"))]
+    pub(crate) fn output_fixture(cid: &str, mut child: tokio::process::Child) -> Self {
+        let attempt = Self::child_fixture(cid, child.id().unwrap() as i32);
+        let reaped = attempt.entry.clone();
+        tokio::spawn(async move {
+            use std::os::unix::process::ExitStatusExt;
+            let status = child.wait().await.unwrap();
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap());
+            *reaped.exit_code.lock().unwrap() = Some(code);
+            reaped.state.send_modify(|state| {
+                state.terminal = true;
+                state.cleaned = true;
+            });
+        });
+        attempt
+    }
+    #[cfg(all(test, feature = "gcp-proof-startup"))]
+    pub(crate) fn arm_fixture(&self) {
+        self.entry.state.send_modify(|s| s.armed = true);
+    }
+
+    #[cfg(all(test, feature = "gcp-proof-startup"))]
+    pub(crate) fn commit_fixture(&self) -> Result<()> {
+        self.entry.observe_if_healthy();
+        let record = CapturedRecord::gcp_export_fixture(b"fixture record".to_vec(), Instant::now());
+        let mut state = self.entry.proof.as_ref().unwrap().lock().unwrap();
+        commit_capture(&self.entry, &mut state, record)
+    }
+
     #[cfg(feature = "final-task")]
-    pub(crate) async fn wait_captured(&self, timeout: Duration) -> Result<()> {
+    pub(crate) async fn wait_captured(&self, deadline: tokio::time::Instant) -> Result<()> {
         let mut state = self.entry.state.subscribe();
         let wait = async {
             loop {
@@ -594,13 +710,19 @@ impl Attempt {
                 state.changed().await?;
             }
         };
-        match tokio::time::timeout(timeout, wait).await {
+        match tokio::time::timeout_at(deadline, wait).await {
             Ok(result) => result,
-            Err(_) => {
-                self.entry.fail_and_kill(Failure::CaptureRejected);
-                bail!("final task capture timeout")
-            }
+            Err(_) => self.capture_timeout(),
         }
+    }
+
+    #[cfg(feature = "final-task")]
+    pub(crate) fn capture_timeout(&self) -> Result<()> {
+        if self.entry.mark_failed_if_pending(Failure::CaptureRejected) {
+            self.entry.kill();
+        }
+        ensure!(self.snapshot().captured, "final task capture timeout");
+        Ok(())
     }
     #[cfg(feature = "final-task")]
     pub(crate) async fn wait_cleaned(&self) -> Result<i32> {
@@ -740,7 +862,7 @@ fn wait_on_owner(shared: &Shared, entry: &Arc<Entry>, status: WaitStatus) -> Res
         WaitStatus::PtraceEvent(_, Signal::SIGTRAP, event) if event == libc::PTRACE_EVENT_EXEC => {
             entry.observe_if_healthy();
             #[cfg(feature = "final-task-native")]
-            if entry.proof.is_some() && shared.fail_capture.swap(false, Ordering::AcqRel) {
+            if entry.proof.is_some() && shared.take_native_failure(NativeFailure::Capture) {
                 entry.fail_and_kill(Failure::CaptureRejected);
                 return Ok(());
             }
@@ -783,7 +905,19 @@ fn wait_on_owner(shared: &Shared, entry: &Arc<Entry>, status: WaitStatus) -> Res
             };
             #[cfg(not(feature = "final-task"))]
             let request = libc::PTRACE_CONT;
-            ptrace(request, entry.task.pid, 0)
+            #[cfg(feature = "final-task-native")]
+            let resume = |request, pid, data| {
+                if request == libc::PTRACE_DETACH
+                    && shared.take_native_failure(NativeFailure::Detach)
+                {
+                    Err(std::io::Error::from_raw_os_error(libc::EIO))
+                } else {
+                    ptrace(request, pid, data)
+                }
+            };
+            #[cfg(not(feature = "final-task-native"))]
+            let resume = ptrace;
+            resume(request, entry.task.pid, 0)
         }
         WaitStatus::PtraceEvent(_, signal, event) if event == libc::PTRACE_EVENT_STOP => {
             if matches!(
@@ -833,7 +967,13 @@ fn owner_loop(shared: Arc<Shared>, receiver: Receiver<Command>) -> Result<()> {
             }
         }
         if shared.stopping.load(Ordering::Acquire) {
-            let started = *shutdown_started.get_or_insert_with(Instant::now);
+            let deadline = *shutdown_started.get_or_insert_with(|| Instant::now() + SHUTDOWN_GRACE);
+            #[cfg(feature = "gcp-proof-startup")]
+            let deadline = shared
+                .gcp_shutdown_deadline
+                .get()
+                .copied()
+                .unwrap_or(deadline);
             #[cfg(feature = "final-task")]
             let _gate = shared
                 .wait_gate
@@ -863,7 +1003,7 @@ fn owner_loop(shared: Arc<Shared>, receiver: Receiver<Command>) -> Result<()> {
                 entry.fail_and_kill(Failure::Shutdown);
             }
             ensure!(
-                started.elapsed() < SHUTDOWN_GRACE,
+                Instant::now() < deadline,
                 "observer shutdown terminal drain timed out"
             );
         }
@@ -911,13 +1051,15 @@ mod tests {
             wait_gate: Mutex::new(()),
             commands,
             stopping: AtomicBool::new(false),
+            #[cfg(feature = "gcp-proof-startup")]
+            gcp_shutdown_deadline: Default::default(),
             capacity: 1,
             #[cfg(feature = "final-task")]
             retired_proof: Mutex::new(Vec::new()),
             #[cfg(feature = "final-task-native")]
             capture_barrier: Mutex::new(None),
             #[cfg(feature = "final-task-native")]
-            fail_capture: AtomicBool::new(false),
+            native_failure: Default::default(),
         });
         (Observer { shared }, entry, receiver)
     }

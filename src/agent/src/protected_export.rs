@@ -52,6 +52,8 @@ pub enum ExportError {
     TooLarge,
     Stopped,
     QuoteFailed,
+    #[cfg(feature = "protected-export-gcp-tdx")]
+    ReportCleanup(attester::gcp_execution_quote::ReportCleanupError),
     Deadline,
     AttemptsExhausted,
     Poisoned,

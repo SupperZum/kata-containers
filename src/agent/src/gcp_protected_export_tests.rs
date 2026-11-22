@@ -128,6 +128,30 @@ fn capture_bound_report_and_original_r_are_sticky_and_output_is_typed() {
     o.shutdown().unwrap();
 }
 #[test]
+fn report_cleanup_failure_is_terminal_and_keeps_the_collection_cause() {
+    use attester::gcp_execution_quote::{GcpExecutionQuoteError, ReportCleanupError};
+    for primary in [None, Some(GcpExecutionQuoteError::Unavailable)] {
+        let error = ExportError::ReportCleanup(ReportCleanupError {
+            collection: primary,
+            errno: libc::EBUSY,
+        });
+        let (exporter, owner, calls, _) = harness(vec![Err(error)]);
+        exporter.reserve("app").unwrap();
+        let record = captured(Duration::ZERO);
+        let challenge = exporter.challenge(&record, [7; 32]).unwrap();
+        exporter.request(record.clone(), &challenge).unwrap();
+        wait(&exporter);
+        assert_eq!(
+            exporter.status(&record).unwrap(),
+            ExportStatus::Exhausted(error)
+        );
+        assert!(exporter.output(&record).unwrap().is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        owner.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn real_fixed_collector_unavailable_retries_three_same_records_without_output() {
     if std::path::Path::new("/sys/kernel/config/tsm/report").exists() {
         return;

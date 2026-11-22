@@ -19,6 +19,8 @@ use ttrpc::{
 
 const SERVICE: &str = "grpc.AgentService";
 const INFLIGHT_REQUESTS: usize = 32;
+// The closed profile has one sandbox pause and one application task.
+pub(super) const MAX_CONCURRENT_WAITS: usize = 2;
 // Each task handler selects only the single runtime-owned custody attempt.
 // No other management/quote/exec route, including future routes, is registered.
 const TASK_METHODS: &[&str] = &[
@@ -183,6 +185,22 @@ impl MethodHandler for PendingTaskHandler {
         self.handler.handler(ctx, request).await
     }
 }
+// Install outside the general RPC budget so queued exit waits cannot claim
+// permits needed for Start or Remove. The inner handler still counts each
+// admitted wait against the total until its reply, cancellation or drop.
+pub(super) fn limit_wait_process(service: &mut Service) {
+    if let Some(handler) = service.methods.remove("WaitProcess") {
+        service.methods.insert(
+            "WaitProcess".into(),
+            Box::new(PendingTaskHandler {
+                handshake: None,
+                budget: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_WAITS)),
+                handler,
+            }),
+        );
+    }
+}
+
 fn rejected_response(status: ttrpc::Status) -> Response {
     let mut response = Response::new();
     response.set_status(status);
@@ -231,6 +249,7 @@ pub(super) fn restrict_agent_services(
         TASK_METHODS.contains(&method.as_str()) || HANDSHAKE_METHODS.contains(&method.as_str())
     });
     bound_service(service, budget, Some(handshake));
+    limit_wait_process(service);
     service.streams.clear();
     Ok(services)
 }
@@ -242,6 +261,37 @@ struct GcpAgentService {
     runtime: crate::final_task_runtime::FinalTaskRuntime,
     observer: crate::exec_observer::Observer,
     handshake: Arc<GcpHandshake>,
+}
+// Between the sandbox gateway and the private proof agent only.
+pub(super) const OUTPUT_POLL: &str = "kata-gcp-output-poll";
+pub(super) const OUTPUT_PENDING: &str = "GCP output pending";
+
+impl GcpAgentService {
+    async fn read_stream(
+        &self,
+        ctx: &TtrpcContext,
+        request: protocols::agent::ReadStreamRequest,
+        stderr: bool,
+    ) -> ttrpc::Result<protocols::agent::ReadStreamResponse> {
+        known(&request.special_fields)?;
+        init_id(&request.container_id, &request.exec_id, false)?;
+        loop {
+            if let Some(data) = self
+                .runtime
+                .poll_stream(&request.container_id, request.len as usize, stderr)
+                .await
+                .map_err(operation)?
+            {
+                return Ok(protocols::agent::ReadStreamResponse {
+                    data,
+                    ..Default::default()
+                });
+            }
+            if ctx.metadata.contains_key(OUTPUT_POLL) {
+                return Err(status(ttrpc::Code::UNAVAILABLE, OUTPUT_PENDING));
+            }
+        }
+    }
 }
 fn known(fields: &protobuf::SpecialFields) -> ttrpc::Result<()> {
     if fields.unknown_fields().iter().next().is_some() {
@@ -317,12 +367,13 @@ impl protocols::agent_ttrpc_async::AgentService for GcpAgentService {
     }
     async fn start_container(
         &self,
-        _: &TtrpcContext,
+        ctx: &TtrpcContext,
         request: protocols::agent::StartContainerRequest,
     ) -> ttrpc::Result<Empty> {
         known(&request.special_fields)?;
+        let deadline = crate::final_task_runtime::gcp_start_deadline(ctx.timeout_nano);
         self.runtime
-            .start(&request.container_id, &self.observer)
+            .start_with_deadline(&request.container_id, Some(deadline))
             .await
             .map_err(operation)?;
         Ok(Empty::new())
@@ -400,35 +451,17 @@ impl protocols::agent_ttrpc_async::AgentService for GcpAgentService {
     }
     async fn read_stdout(
         &self,
-        _: &TtrpcContext,
+        ctx: &TtrpcContext,
         request: protocols::agent::ReadStreamRequest,
     ) -> ttrpc::Result<protocols::agent::ReadStreamResponse> {
-        known(&request.special_fields)?;
-        init_id(&request.container_id, &request.exec_id, false)?;
-        let data = self
-            .runtime
-            .read_stdout(&request.container_id, request.len as usize)
-            .map_err(operation)?;
-        Ok(protocols::agent::ReadStreamResponse {
-            data,
-            ..Default::default()
-        })
+        self.read_stream(ctx, request, false).await
     }
     async fn read_stderr(
         &self,
-        _: &TtrpcContext,
+        ctx: &TtrpcContext,
         request: protocols::agent::ReadStreamRequest,
     ) -> ttrpc::Result<protocols::agent::ReadStreamResponse> {
-        known(&request.special_fields)?;
-        init_id(&request.container_id, &request.exec_id, false)?;
-        let data = self
-            .runtime
-            .read_stderr(&request.container_id, request.len as usize)
-            .map_err(operation)?;
-        Ok(protocols::agent::ReadStreamResponse {
-            data,
-            ..Default::default()
-        })
+        self.read_stream(ctx, request, true).await
     }
     async fn close_stdin(
         &self,
@@ -469,6 +502,18 @@ impl protocols::health_ttrpc_async::Health for GcpHealthService {
             ..Default::default()
         })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn output_fixture_service(
+    runtime: crate::final_task_runtime::FinalTaskRuntime,
+    observer: crate::exec_observer::Observer,
+) -> HashMap<String, Service> {
+    protocols::agent_ttrpc_async::create_agent_service(Arc::new(GcpAgentService {
+        runtime,
+        observer,
+        handshake: Arc::new(GcpHandshake::new()),
+    }))
 }
 
 pub(crate) fn start_gcp_proof(
@@ -855,6 +900,11 @@ mod tests {
                 release: release.clone(),
             }),
         );
+        let removes = Arc::new(AtomicUsize::new(0));
+        services.get_mut(SERVICE).unwrap().methods.insert(
+            "RemoveContainer".into(),
+            Box::new(Counting(removes.clone())),
+        );
         let budget = Arc::new(tokio::sync::Semaphore::new(INFLIGHT_REQUESTS));
         let services = restrict_agent_services(services, handshake, budget.clone()).unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -872,24 +922,41 @@ mod tests {
             ..Default::default()
         };
         let mut owners = Vec::new();
-        for _ in 0..INFLIGHT_REQUESTS {
+        for _ in 0..MAX_CONCURRENT_WAITS {
             let client = client.clone();
             let request = request();
             owners.push(tokio::spawn(async move { client.request(request).await }));
         }
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            entered.acquire_many(INFLIGHT_REQUESTS as u32),
+            entered.acquire_many(MAX_CONCURRENT_WAITS as u32),
         )
         .await
         .unwrap()
         .unwrap()
         .forget();
-        assert_eq!(budget.available_permits(), 0);
+        assert_eq!(
+            budget.available_permits(),
+            INFLIGHT_REQUESTS - MAX_CONCURRENT_WAITS
+        );
         let ttrpc::Error::RpcStatus(status) = client.request(request()).await.err().unwrap() else {
             panic!("expected capacity rejection");
         };
         assert_eq!(status.code(), ttrpc::Code::RESOURCE_EXHAUSTED);
+        let remove = || Request {
+            method: "RemoveContainer".into(),
+            ..request()
+        };
+        // The control call still observes the overall bound.
+        let remaining = budget
+            .try_acquire_many((INFLIGHT_REQUESTS - MAX_CONCURRENT_WAITS) as u32)
+            .unwrap();
+        assert!(
+            matches!(client.request(remove()).await, Err(ttrpc::Error::RpcStatus(s)) if s.code() == ttrpc::Code::RESOURCE_EXHAUSTED)
+        );
+        drop(remaining);
+        client.request(remove()).await.unwrap();
+        assert_eq!(removes.load(Ordering::SeqCst), 1);
         release.notify_waiters();
         for owner in owners {
             owner.await.unwrap().unwrap();

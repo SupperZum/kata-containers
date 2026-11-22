@@ -125,6 +125,8 @@ struct Gateway {
     candidates: mpsc::Sender<GatewayCandidate>,
     pause: AsyncMutex<pause::Pause>,
     mutations: AsyncMutex<()>,
+    stdout_reader: AsyncMutex<()>,
+    stderr_reader: AsyncMutex<()>,
 }
 
 #[cfg(any(test, feature = "protected-export-gcp-native"))]
@@ -151,6 +153,8 @@ fn bind_inner(
         candidates: candidate_tx,
         pause: AsyncMutex::default(),
         mutations: AsyncMutex::default(),
+        stdout_reader: AsyncMutex::default(),
+        stderr_reader: AsyncMutex::default(),
     });
     let mut agent = agent_ttrpc_async::create_agent_service(gateway.clone());
     agent.retain(|name, _| name == AGENT_SERVICE);
@@ -387,6 +391,17 @@ impl Gateway {
         Ok(())
     }
 
+    async fn require_running_pause(&self) -> ttrpc::Result<()> {
+        if self.pause.lock().await.running().map_err(rejected)? {
+            Ok(())
+        } else {
+            Err(status(
+                Code::FAILED_PRECONDITION,
+                "running sandbox pause required",
+            ))
+        }
+    }
+
     fn sandbox_id(&self) -> ttrpc::Result<String> {
         self.lock()
             .map_err(rejected)?
@@ -404,6 +419,45 @@ impl Gateway {
                 Ok(app.backend.clone())
             }
             _ => Err(status(Code::FAILED_PRECONDITION, "app admission required")),
+        }
+    }
+
+    async fn read_stream(
+        &self,
+        request: ReadStreamRequest,
+        stderr: bool,
+    ) -> ttrpc::Result<ReadStreamResponse> {
+        use crate::gcp_rpc::{OUTPUT_PENDING, OUTPUT_POLL};
+        known(&request.special_fields)?;
+        init_task(&request.container_id, &request.exec_id, false)?;
+        if request.container_id == self.sandbox_id()? {
+            return Ok(ReadStreamResponse::new());
+        }
+        let reader = if stderr {
+            &self.stderr_reader
+        } else {
+            &self.stdout_reader
+        };
+        let _reader = reader
+            .try_lock()
+            .map_err(|_| status(Code::RESOURCE_EXHAUSTED, "app stream already has a reader"))?;
+        loop {
+            let backend = self.app_backend(&request.container_id)?;
+            let mut ctx = backend_context(BACKEND_TIME);
+            ctx.add(OUTPUT_POLL.into(), "1".into());
+            let result = if stderr {
+                backend.read_stderr(ctx, &request).await
+            } else {
+                backend.read_stdout(ctx, &request).await
+            };
+            match result {
+                Err(ttrpc::Error::RpcStatus(s))
+                    if s.code() == Code::UNAVAILABLE && s.message() == OUTPUT_PENDING =>
+                {
+                    continue
+                }
+                other => return other,
+            }
         }
     }
 
@@ -769,6 +823,7 @@ fn restrict(
             };
             service.methods.insert(name, Box::new(handler));
         }
+        crate::gcp_rpc::limit_wait_process(service);
         service.streams.clear();
     }
     Ok(())
@@ -964,6 +1019,7 @@ impl AgentService for Gateway {
                 .await
                 .map_err(|_| status(Code::FAILED_PRECONDITION, "app admission cancelled"))?;
             let _mutation = self.mutations.lock().await;
+            self.require_running_pause().await?;
             self.ensure_open().map_err(rejected)?;
             activation
                 .backend
@@ -981,7 +1037,7 @@ impl AgentService for Gateway {
 
     async fn start_container(
         &self,
-        _: &TtrpcContext,
+        ctx: &TtrpcContext,
         request: StartContainerRequest,
     ) -> ttrpc::Result<Empty> {
         known(&request.special_fields)?;
@@ -991,16 +1047,21 @@ impl AgentService for Gateway {
             pause.start().await.map_err(rejected)?;
             return Ok(Empty::new());
         }
-        let _mutation = self.mutations.lock().await;
-        if !self.pause.lock().await.running().map_err(rejected)? {
-            return Err(status(
-                Code::FAILED_PRECONDITION,
-                "running sandbox pause required",
-            ));
-        }
-        self.start_app(&request.container_id)?
-            .start_container(backend_context(BACKEND_TIME), &request)
-            .await
+        let deadline = crate::final_task_runtime::gcp_start_deadline(ctx.timeout_nano);
+        let expired = || status(Code::DEADLINE_EXCEEDED, "app start deadline");
+        tokio::time::timeout_at(deadline, async {
+            let _mutation = self.mutations.lock().await;
+            self.require_running_pause().await?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(expired());
+            }
+            self.start_app(&request.container_id)?
+                .start_container(backend_context(remaining), &request)
+                .await
+        })
+        .await
+        .map_err(|_| expired())?
     }
 
     async fn remove_container(
@@ -1122,31 +1183,15 @@ impl AgentService for Gateway {
         _: &TtrpcContext,
         request: ReadStreamRequest,
     ) -> ttrpc::Result<ReadStreamResponse> {
-        known(&request.special_fields)?;
-        init_task(&request.container_id, &request.exec_id, false)?;
-        if request.container_id == self.sandbox_id()? {
-            return Ok(ReadStreamResponse::new());
-        }
-        self.app_backend(&request.container_id)?
-            .read_stdout(backend_context(BACKEND_TIME), &request)
-            .await
+        self.read_stream(request, false).await
     }
-
     async fn read_stderr(
         &self,
         _: &TtrpcContext,
         request: ReadStreamRequest,
     ) -> ttrpc::Result<ReadStreamResponse> {
-        known(&request.special_fields)?;
-        init_task(&request.container_id, &request.exec_id, false)?;
-        if request.container_id == self.sandbox_id()? {
-            return Ok(ReadStreamResponse::new());
-        }
-        self.app_backend(&request.container_id)?
-            .read_stderr(backend_context(BACKEND_TIME), &request)
-            .await
+        self.read_stream(request, true).await
     }
-
     async fn close_stdin(
         &self,
         _: &TtrpcContext,

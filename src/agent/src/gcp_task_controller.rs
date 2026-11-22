@@ -4,7 +4,7 @@ use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use execution_proof_contract::{gcp_startup::GcpAttemptPlanV1, Signed};
 use image_rs::preparation::launch_spec::{
-    BoundEffectiveSpec, EffectiveSpecLimits, EffectiveSpecPolicy,
+    BoundEffectiveSpec, EffectiveSpecPolicy, GCP_SPEC_LIMITS,
 };
 use protobuf::MessageField;
 use protocols::{
@@ -26,7 +26,7 @@ use std::{
 use tokio::time::Instant;
 
 const MAX_CONTROL: usize = 2 << 20;
-const MAX_SPEC: usize = 256 << 10;
+const MAX_SPEC: usize = GCP_SPEC_LIMITS.spec_bytes;
 const STDIO_BYTES: u32 = 32768;
 const PROFILE_VERSION: &str = "onb17.gcp-proof-startup.v1";
 const PROFILE_MARKER: &str = "gcp-proof-startup";
@@ -95,17 +95,7 @@ fn checked_candidate(raw: &[u8], plan: &GcpAttemptPlanV1) -> Result<BoundEffecti
             gid: 1000,
             seccomp_syscalls: vec!["execveat".into(), "exit_group".into(), "write".into()],
         },
-        EffectiveSpecLimits {
-            spec_bytes: MAX_SPEC,
-            args: 32,
-            env: 64,
-            string_bytes: 4096,
-            total_string_bytes: 32 << 10,
-            path_bytes: 256,
-            path_components: 32,
-            syscalls: 3,
-            json_depth: 16,
-        },
+        GCP_SPEC_LIMITS,
     )?)
 }
 fn parse_control(wire: &[u8]) -> Result<Prepared> {
@@ -441,8 +431,8 @@ where
             }
         }
         if data.is_empty() {
-            // Empty reads before Wait returns mean EAGAIN, not EOF. Once the
-            // wait response is received, the first empty read ends this drain.
+            // Older agents can return an empty reply on EAGAIN. Confirm EOF
+            // with a read issued after Wait when talking to either version.
             if issued_after_wait {
                 return Ok(());
             }

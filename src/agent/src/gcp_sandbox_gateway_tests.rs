@@ -455,8 +455,14 @@ async fn gateway_keeps_app_create_pending_until_exact_bind_and_attach() {
     backend_server.shutdown().await.unwrap();
 }
 
-async fn start_app_with_exit_barrier() -> (Fixture, Server, Arc<Backend>) {
-    let mut fixture = Fixture::start_with_mode(SANDBOX, true).await;
+async fn pending_with_backend(
+    fixture: &mut Fixture,
+) -> (
+    Server,
+    String,
+    Arc<Backend>,
+    tokio::task::JoinHandle<ttrpc::Result<Empty>>,
+) {
     let address = format!(
         "unix://{}",
         fixture.directory.path().join("app.sock").display()
@@ -481,6 +487,12 @@ async fn start_app_with_exit_barrier() -> (Fixture, Server, Arc<Backend>) {
         .unwrap()
         .unwrap();
     fixture.gateway.bind(CID, IMAGE, &candidate()).unwrap();
+    (server, address, backend, create)
+}
+
+async fn start_app_with_exit_barrier() -> (Fixture, Server, Arc<Backend>) {
+    let mut fixture = Fixture::start_with_mode(SANDBOX, true).await;
+    let (server, address, backend, create) = pending_with_backend(&mut fixture).await;
     fixture.gateway.attach(&address).await.unwrap();
     create.await.unwrap().unwrap();
     fixture
@@ -489,6 +501,46 @@ async fn start_app_with_exit_barrier() -> (Fixture, Server, Arc<Backend>) {
         .await
         .unwrap();
     (fixture, server, backend)
+}
+
+#[tokio::test]
+async fn exited_pause_prevents_deferred_backend_create() {
+    for exit_before_attach in [true, false] {
+        let mut fixture = Fixture::start().await;
+        let (mut server, address, backend, create) = pending_with_backend(&mut fixture).await;
+        let mutation = fixture.gateway.state.mutations.lock().await;
+        if !exit_before_attach {
+            fixture.gateway.attach(&address).await.unwrap();
+        }
+        fixture
+            .gateway
+            .state
+            .pause
+            .lock()
+            .await
+            .signal(libc::SIGTERM)
+            .unwrap();
+        assert_eq!(
+            fixture
+                .host
+                .wait_process(backend_context(TEST_TIME), &wait(SANDBOX))
+                .await
+                .unwrap()
+                .status,
+            128 + libc::SIGTERM
+        );
+        if exit_before_attach {
+            fixture.gateway.attach(&address).await.unwrap();
+        }
+        drop(mutation);
+        assert!(
+            matches!(create.await.unwrap(), Err(ttrpc::Error::RpcStatus(s)) if s.code() == Code::FAILED_PRECONDITION)
+        );
+        assert_eq!(backend.creates.load(Ordering::SeqCst), 0);
+        assert!(*fixture.gateway.state.aborted.borrow());
+        fixture.stop().await;
+        server.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -724,14 +776,21 @@ async fn qualification_go_client_matches_gateway_wire_and_waits_for_ack() {
 async fn explicit_teardown_cancels_held_app_wait_process() {
     for destroy_sandbox in [false, true] {
         let (fixture, mut server, backend) = start_app_with_exit_barrier().await;
-        let host = fixture.host.clone();
-        let app_wait = tokio::spawn(async move {
-            host.wait_process(backend_context(TEST_TIME), &wait(CID))
+        let mut waits = Vec::new();
+        for _ in 0..crate::gcp_rpc::MAX_CONCURRENT_WAITS {
+            let host = fixture.host.clone();
+            waits.push(tokio::spawn(async move {
+                host.wait_process(backend_context(TEST_TIME), &wait(CID))
+                    .await
+            }));
+            tokio::time::timeout(TEST_TIME, backend.terminal_status.notified())
                 .await
-        });
-        tokio::time::timeout(TEST_TIME, backend.terminal_status.notified())
-            .await
-            .unwrap();
+                .unwrap();
+        }
+        assert!(
+            matches!(fixture.host.wait_process(backend_context(TEST_TIME), &wait(CID)).await,
+            Err(ttrpc::Error::RpcStatus(s)) if s.code() == Code::RESOURCE_EXHAUSTED)
+        );
         if destroy_sandbox {
             fixture
                 .host
@@ -745,11 +804,10 @@ async fn explicit_teardown_cancels_held_app_wait_process() {
                 .await
                 .unwrap();
         }
-        let result = app_wait.await.unwrap();
-        assert!(matches!(
-            result,
-            Err(ttrpc::Error::RpcStatus(ref status)) if status.code() == Code::CANCELLED
-        ));
+        for wait in waits {
+            assert!(matches!(wait.await.unwrap(),
+                Err(ttrpc::Error::RpcStatus(s)) if s.code() == Code::CANCELLED));
+        }
         assert!(fixture.gateway.release_app_exit().is_err());
         assert_eq!(backend.removes.load(Ordering::Relaxed), 1);
         fixture.stop().await;
@@ -948,4 +1006,335 @@ async fn disconnected_frontend_consumes_pending_app_attempt() {
         .unwrap();
     assert!(fixture.gateway.bind(CID, IMAGE, &candidate()).is_err());
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn app_streams_survive_idle_and_remove() {
+    use crate::{exec_observer::Observer, final_task_runtime::FinalTaskRuntime};
+    use tokio::io::AsyncWriteExt;
+
+    for remove in [false, true] {
+        let fixture = Fixture::start().await;
+        let (runtime, mut input) = FinalTaskRuntime::output_fixture(CID);
+        let (observer, owner) = Observer::start(1).unwrap();
+        let address = format!(
+            "unix://{}",
+            fixture.directory.path().join("app.sock").display()
+        );
+        let mut server = Server::new().bind(&address).unwrap().register_service(
+            crate::gcp_rpc::output_fixture_service(runtime.clone(), observer.clone()),
+        );
+        server.start().await.unwrap();
+        fixture.gateway.state.lock().unwrap().app = App::Attached(Attached {
+            cid: CID.into(),
+            backend: AgentServiceClient::new(Client::connect(&address).await.unwrap()),
+            created: true,
+            started: true,
+            removed: false,
+        });
+        if !remove {
+            // A cancelled idle poll must release the reader slot and leave the
+            // pipe intact for the replacement shim reader.
+            let request = ReadStreamRequest {
+                container_id: CID.into(),
+                exec_id: CID.into(),
+                len: 32768,
+                ..Default::default()
+            };
+            let timed_read = fixture
+                .host
+                .read_stdout(backend_context(Duration::from_millis(150)), &request);
+            let verify_slot = async {
+                tokio::time::timeout(TEST_TIME, async {
+                    while fixture.gateway.state.stdout_reader.try_lock().is_ok() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            };
+            let (result, ()) = tokio::join!(timed_read, verify_slot);
+            assert!(result.is_err());
+            drop(
+                tokio::time::timeout(TEST_TIME, fixture.gateway.state.stdout_reader.lock())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let readers = fixture.host.clone();
+        let socket = fixture.directory.path().join("gateway.sock");
+        let copy = tokio::spawn(async move {
+            if let Some(shim) = std::env::var_os("KATA_STDIO_TEST_SHIM") {
+                let status = tokio::process::Command::new(shim)
+                    .arg("-test.run=^TestGcpOutputFixture$")
+                    .arg("-test.v")
+                    .env("KATA_STDIO_SOCKET", socket)
+                    .env("KATA_STDIO_CID", CID)
+                    .env("KATA_STDIO_REMOVE", if remove { "1" } else { "0" })
+                    .kill_on_drop(true)
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+                return;
+            }
+            let read = |stderr| {
+                let client = readers.clone();
+                async move {
+                    let request = ReadStreamRequest {
+                        container_id: CID.into(),
+                        exec_id: CID.into(),
+                        len: 32768,
+                        ..Default::default()
+                    };
+                    let mut data = Vec::new();
+                    loop {
+                        let ctx = backend_context(Duration::from_secs(15));
+                        let response = if stderr {
+                            client.read_stderr(ctx, &request).await
+                        } else {
+                            client.read_stdout(ctx, &request).await
+                        };
+                        match response {
+                            Ok(chunk) if chunk.data.is_empty() => break,
+                            Ok(chunk) => data.extend(chunk.data),
+                            Err(_) if remove => break,
+                            Err(e) => panic!("read stream: {}", e),
+                        }
+                    }
+                    data
+                }
+            };
+            let (stdout, stderr) = tokio::join!(read(false), read(true));
+            if remove {
+                assert!(stdout.is_empty() && stderr.is_empty());
+            } else {
+                assert_eq!(stdout, b"late-stdout\n");
+                assert_eq!(stderr, b"late-stderr\n");
+            }
+        });
+        let gateway = &fixture.gateway.state;
+        tokio::time::timeout(TEST_TIME, async {
+            while gateway.stdout_reader.try_lock().is_ok()
+                || gateway.stderr_reader.try_lock().is_ok()
+            {
+                assert!(!copy.is_finished(), "output reader ended before data");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if remove {
+            fixture
+                .host
+                .remove_container(backend_context(TEST_TIME), &remove_request(CID))
+                .await
+                .unwrap();
+            assert!(runtime.snapshot(CID).is_err());
+        } else {
+            tokio::time::sleep(BACKEND_TIME + Duration::from_millis(200)).await;
+            assert!(!copy.is_finished());
+            input.write_all(b"go\n").await.unwrap();
+            assert_eq!(runtime.wait(CID).await.unwrap(), 0);
+        }
+        tokio::time::timeout(TEST_TIME, copy)
+            .await
+            .unwrap()
+            .unwrap();
+        fixture.stop().await;
+        server.shutdown().await.unwrap();
+        observer.shutdown();
+        owner.join().unwrap().unwrap();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartOrder {
+    RpcBeforeRelease,
+    RpcAfterCommit,
+    CaptureTimeoutFirst,
+    CaptureCommitFirst,
+}
+
+struct StartBackend {
+    order: StartOrder,
+    runtime: crate::final_task_runtime::FinalTaskRuntime,
+    released: std::sync::atomic::AtomicBool,
+    finished: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl AgentService for StartBackend {
+    async fn start_container(
+        &self,
+        ctx: &TtrpcContext,
+        request: StartContainerRequest,
+    ) -> ttrpc::Result<Empty> {
+        use crate::final_task_runtime::start_attempt;
+        let _finished = scopeguard::guard((), |_| self.finished.notify_one());
+        let attempt = self.runtime.attempt(&request.container_id).unwrap();
+        let server_timeout = matches!(
+            self.order,
+            StartOrder::RpcBeforeRelease | StartOrder::RpcAfterCommit
+        );
+        if server_timeout {
+            assert!((1..=250_000_000).contains(&ctx.timeout_nano));
+        }
+        if self.order != StartOrder::RpcBeforeRelease {
+            attempt.arm_fixture();
+        }
+        let deadline = tokio::time::Instant::now()
+            + if self.order == StartOrder::CaptureTimeoutFirst {
+                Duration::from_millis(50)
+            } else {
+                TEST_TIME
+            };
+        let start = start_attempt(&attempt, Some(deadline), || {
+            self.released.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        tokio::pin!(start);
+        assert!(futures::poll!(&mut start).is_pending());
+        match self.order {
+            StartOrder::RpcBeforeRelease | StartOrder::RpcAfterCommit => {
+                if self.order == StartOrder::RpcAfterCommit {
+                    attempt.commit_fixture().unwrap();
+                }
+                // Hold the live Start future at this boundary until ttrpc drops its handler.
+                std::future::pending::<()>().await;
+            }
+            StartOrder::CaptureTimeoutFirst => {
+                let error = start.await.unwrap_err();
+                assert!(attempt.commit_fixture().is_err());
+                return Err(rejected(error));
+            }
+            StartOrder::CaptureCommitFirst => {
+                attempt.commit_fixture().unwrap();
+                // The timer became ready after the waiter last read its snapshot.
+                attempt.capture_timeout().map_err(rejected)?;
+                start.await.map_err(rejected)?;
+            }
+        }
+        Ok(Empty::new())
+    }
+    async fn remove_container(
+        &self,
+        _: &TtrpcContext,
+        request: RemoveContainerRequest,
+    ) -> ttrpc::Result<Empty> {
+        self.runtime
+            .remove(&request.container_id)
+            .await
+            .map_err(rejected)?;
+        Ok(Empty::new())
+    }
+}
+
+#[tokio::test]
+async fn start_deadlines_preserve_the_winning_outcome_and_allow_remove() {
+    use crate::{exec_observer::Failure, final_task_runtime::FinalTaskRuntime};
+    use tokio::io::AsyncWriteExt;
+    for order in [
+        StartOrder::RpcBeforeRelease,
+        StartOrder::RpcAfterCommit,
+        StartOrder::CaptureTimeoutFirst,
+        StartOrder::CaptureCommitFirst,
+    ] {
+        let fixture = Fixture::start().await;
+        let (runtime, mut input) = FinalTaskRuntime::output_fixture(CID);
+        let backend = Arc::new(StartBackend {
+            order,
+            runtime: runtime.clone(),
+            released: false.into(),
+            finished: Default::default(),
+        });
+        let address = format!(
+            "unix://{}",
+            fixture.directory.path().join("start.sock").display()
+        );
+        let mut server = Server::new()
+            .bind(&address)
+            .unwrap()
+            .register_service(agent_ttrpc_async::create_agent_service(backend.clone()));
+        server.start().await.unwrap();
+        fixture.gateway.state.lock().unwrap().app = App::Attached(Attached {
+            cid: CID.into(),
+            backend: AgentServiceClient::new(Client::connect(&address).await.unwrap()),
+            created: true,
+            started: false,
+            removed: false,
+        });
+        let rpc_budget = match order {
+            StartOrder::RpcBeforeRelease | StartOrder::RpcAfterCommit => Duration::from_millis(250),
+            _ => TEST_TIME,
+        };
+        let first = fixture
+            .host
+            .start_container(backend_context(rpc_budget), &start(CID))
+            .await;
+        match order {
+            StartOrder::RpcBeforeRelease | StartOrder::RpcAfterCommit => {
+                let error = first.unwrap_err();
+                assert!(
+                    matches!(&error, ttrpc::Error::RpcStatus(s) if s.code() == Code::DEADLINE_EXCEEDED)
+                        || error.to_string().to_lowercase().contains("timeout"),
+                    "{:?}: {:?}",
+                    order,
+                    error
+                );
+            }
+            StartOrder::CaptureTimeoutFirst => assert!(
+                matches!(first, Err(ttrpc::Error::RpcStatus(s)) if s.code() == Code::FAILED_PRECONDITION)
+            ),
+            StartOrder::CaptureCommitFirst => {
+                first.unwrap();
+            }
+        }
+        tokio::time::timeout(Duration::from_secs(2), backend.finished.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.released.load(Ordering::SeqCst),
+            order != StartOrder::RpcBeforeRelease
+        );
+        let (failure, code) = match order {
+            StartOrder::RpcBeforeRelease => (Some(Failure::Cancelled), 137),
+            StartOrder::CaptureTimeoutFirst => (Some(Failure::CaptureRejected), 137),
+            _ => {
+                // Normal exit, separately from RPC cancellation and later Remove.
+                input.write_all(b"go\n").await.unwrap();
+                (None, 0)
+            }
+        };
+        assert_eq!(
+            tokio::time::timeout(TEST_TIME, runtime.wait(CID))
+                .await
+                .unwrap()
+                .unwrap(),
+            code
+        );
+        assert_eq!(runtime.snapshot(CID).unwrap().failure, failure);
+        let record = runtime.record(CID).unwrap();
+        assert_eq!(
+            record.as_deref(),
+            if failure.is_none() {
+                Some(&b"fixture record"[..])
+            } else {
+                None
+            }
+        );
+        assert!(
+            matches!(fixture.host.start_container(backend_context(TEST_TIME), &start(CID)).await,
+            Err(ttrpc::Error::RpcStatus(s)) if s.code() == Code::FAILED_PRECONDITION)
+        );
+        fixture
+            .host
+            .remove_container(backend_context(TEST_TIME), &remove_request(CID))
+            .await
+            .unwrap();
+        assert!(runtime.snapshot(CID).is_err());
+        assert_eq!(runtime.record(CID).unwrap(), record);
+        fixture.stop().await;
+        server.shutdown().await.unwrap();
+    }
 }

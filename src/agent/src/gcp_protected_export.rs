@@ -217,12 +217,16 @@ impl Backend for FixedBackend {
     ) -> Result<attester::gcp_execution_quote::GcpRawExecutionEvidence, ExportError> {
         use attester::gcp_execution_quote::{
             collect_gcp_tdx_execution_evidence, GcpExecutionQuoteError as E,
+            GcpQuoteCollectionError,
         };
-        collect_gcp_tdx_execution_evidence(report).map_err(|e| match e {
-            E::Unavailable => ExportError::QuoteFailed,
-            E::Bounds => ExportError::TooLarge,
-            E::InvalidBinding => ExportError::InvalidChallenge,
-            E::InvalidEvidence => ExportError::InvalidConfiguration,
+        collect_gcp_tdx_execution_evidence(report).map_err(|error| match error {
+            GcpQuoteCollectionError::ReportCleanup(failure) => ExportError::ReportCleanup(failure),
+            GcpQuoteCollectionError::Collection(e) => match e {
+                E::Unavailable => ExportError::QuoteFailed,
+                E::Bounds => ExportError::TooLarge,
+                E::InvalidBinding => ExportError::InvalidChallenge,
+                E::InvalidEvidence => ExportError::InvalidConfiguration,
+            },
         })
     }
 }
@@ -462,6 +466,9 @@ fn status(s: &State, c: &Control) -> ExportStatus {
     if c.stopped.load(Ordering::Acquire) {
         return ExportStatus::Stopped;
     }
+    if let Some(error @ ExportError::ReportCleanup(_)) = s.error {
+        return ExportStatus::Exhausted(error);
+    }
     if s.in_flight.is_none()
         && s.record
             .as_ref()
@@ -556,6 +563,8 @@ fn process(slot: &Slot, inner: &Inner, backend: &mut dyn Backend, backoff: [Dura
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let result = if inner.control.stopped.load(Ordering::Acquire) {
             Err(ExportError::Stopped)
+        } else if matches!(result, Err(ExportError::ReportCleanup(_))) {
+            result
         } else if start.elapsed() >= QUOTE_TIME
             || record.gcp_captured_at().elapsed() >= PENDING_TIME
         {
