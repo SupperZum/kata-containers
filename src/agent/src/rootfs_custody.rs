@@ -157,27 +157,27 @@ impl ReceiverFactory {
         spec: BoundEffectiveSpec,
         limits: ReceiverLimits,
     ) -> Result<ReceiverOwner, ReceiverError> {
+        self.begin_with_config(channel, AdmissionConfiguration::Legacy(configuration), spec, limits)
+    }
+
+    fn begin_with_config(
+        &self,
+        channel: StartupBoundChannel,
+        configuration: AdmissionConfiguration,
+        spec: BoundEffectiveSpec,
+        limits: ReceiverLimits,
+    ) -> Result<ReceiverOwner, ReceiverError> {
         limits.validate()?;
         if channel.role() != Role::Kata {
             return Err(ReceiverError::WrongRole);
         }
-        let expected_spec =
-            decode::<48>(&configuration.expected_grant.binding.effective_launch_sha384)?;
-        if spec.sha384() != configuration.expected_grant.binding.effective_launch_sha384 {
+        let (binding, grant) = configuration.binding()?;
+        let expected_spec = decode::<48>(&binding.effective_launch_sha384)?;
+        if spec.sha384() != binding.effective_launch_sha384 {
             return Err(ReceiverError::BindingMismatch);
         }
-        let expected_manifest = decode::<32>(
-            &configuration
-                .expected_grant
-                .binding
-                .selected_manifest_sha256,
-        )?;
-        let expected_policy =
-            decode::<48>(&configuration.expected_grant.binding.image_policy_sha384)?;
-        let grant = configuration
-            .expected_grant
-            .digest_sha384()
-            .map_err(|_| ReceiverError::InvalidConfiguration)?;
+        let expected_manifest = decode::<32>(&binding.selected_manifest_sha256)?;
+        let expected_policy = decode::<48>(&binding.image_policy_sha384)?;
         let challenge = ReceiverChallenge::new(&channel, decode::<48>(&grant)?)
             .map_err(ReceiverError::Enrollment)?;
         let deadline = Instant::now()
@@ -187,7 +187,7 @@ impl ReceiverFactory {
             channel: Some(channel),
             phase: Phase::SendChallenge,
             challenge: Some(challenge),
-            configuration: Some(AdmissionConfiguration::Legacy(configuration)),
+            configuration: Some(configuration),
             verifier: None,
             admission: None,
             #[cfg(feature = "protected-export")]
@@ -196,6 +196,8 @@ impl ReceiverFactory {
             announcement: None,
             origin: None,
             provenance: None,
+            #[cfg(feature = "protected-export-gcp-snp")]
+            measured_rootfs: None,
             pending_view: None,
             validated: None,
             commit: None,
@@ -213,6 +215,24 @@ impl ReceiverFactory {
             ack_sent: false,
             duplicate_finalized: false,
         })
+    }
+    #[cfg(feature = "protected-export-gcp-snp")]
+    pub(crate) fn begin_snp(
+        &self,
+        channel: StartupBoundChannel,
+        configuration: execution_proof_handoff::gcp_snp_startup::Admission,
+        spec: BoundEffectiveSpec,
+        limits: ReceiverLimits,
+        rootfs: execution_proof_handoff::gcp_snp_startup::MeasuredRootfs,
+    ) -> Result<ReceiverOwner, ReceiverError> {
+        use execution_proof_handoff::gcp_snp_startup::Admission;
+        let configuration = match configuration {
+            Admission::Legacy(config) => AdmissionConfiguration::Legacy(config),
+            Admission::Pod(config) => AdmissionConfiguration::Snp(config),
+        };
+        let mut owner = self.begin_with_config(channel, configuration, spec, limits)?;
+        owner.measured_rootfs = Some(rootfs);
+        Ok(owner)
     }
     #[cfg(feature = "protected-export-gcp-tdx")]
     pub fn begin_gcp(
@@ -261,6 +281,8 @@ impl ReceiverFactory {
             announcement: None,
             origin: None,
             provenance: None,
+            #[cfg(feature = "protected-export-gcp-snp")]
+            measured_rootfs: None,
             pending_view: None,
             validated: None,
             commit: None,
@@ -316,16 +338,34 @@ enum Phase {
 // can enter only through its separate trusted constructor and strong verifier.
 enum AdmissionConfiguration {
     Legacy(GuestAdmissionConfig),
+    #[cfg(feature = "protected-export-gcp-snp")]
+    Snp(execution_proof_handoff::admission::snp::SnpGuestAdmissionConfig),
     #[cfg(feature = "protected-export-gcp-tdx")]
     Gcp(execution_proof_handoff::admission::gcp::GcpGuestAdmissionConfig),
 }
 impl AdmissionConfiguration {
+    fn binding(&self) -> Result<(&execution_proof_handoff::admission::LaunchBinding, String), ReceiverError> {
+        let grant = match self {
+            Self::Legacy(config) => &config.expected_grant,
+            #[cfg(feature = "protected-export-gcp-tdx")]
+            Self::Gcp(config) => &config.expected_grant,
+            #[cfg(feature = "protected-export-gcp-snp")]
+            Self::Snp(config) => return Ok((config.binding(), config.permit_sha384().into())),
+        };
+        let digest = grant.digest_sha384().map_err(|_| ReceiverError::InvalidConfiguration)?;
+        Ok((&grant.binding, digest))
+    }
+
     fn into_verifier(
         self,
         enrollment: execution_proof_handoff::admission::PendingReceiverEnrollment,
     ) -> Result<AdmissionVerifier, ReceiverEnrollmentError> {
         match self {
             Self::Legacy(config) => Ok(AdmissionVerifier::Legacy(ReceiverAdmissionVerifier::new(
+                config, enrollment,
+            )?)),
+            #[cfg(feature = "protected-export-gcp-snp")]
+            Self::Snp(config) => Ok(AdmissionVerifier::Legacy(ReceiverAdmissionVerifier::new_snp(
                 config, enrollment,
             )?)),
             #[cfg(feature = "protected-export-gcp-tdx")]
@@ -379,6 +419,8 @@ pub struct ReceiverOwner {
     announcement: Option<CustodyAnnouncement>,
     origin: Option<OwnedFd>,
     provenance: Option<PreparationProvenance>,
+    #[cfg(feature = "protected-export-gcp-snp")]
+    measured_rootfs: Option<execution_proof_handoff::gcp_snp_startup::MeasuredRootfs>,
     pending_view: Option<ReceivedMountedView>,
     validated: Option<ValidatedReceipt>,
     commit: Option<PCommit>,
@@ -613,16 +655,7 @@ impl ReceiverOwner {
             description.provenance_bytes,
             self.limits.provenance_bytes,
         )?;
-        let provenance = PreparationProvenance::decode(&bytes, self.limits.provenance_bytes)
-            .map_err(ReceiverError::Protocol)?;
-        provenance
-            .validate_for(announcement)
-            .map_err(ReceiverError::Protocol)?;
-        if decode::<32>(&provenance.manifest_sha256)? != self.expected_manifest
-            || decode::<48>(&provenance.signature.policy_sha384)? != self.expected_policy
-        {
-            return Err(ReceiverError::BindingMismatch);
-        }
+        let (provenance, inodes) = self.check_provenance(announcement, &bytes)?;
         if duplicate {
             self.phase = if self.duplicate_finalized {
                 Phase::SendAck
@@ -662,7 +695,7 @@ impl ReceiverOwner {
             return Err(ReceiverError::Cancelled);
         }
         let actual = view.summary();
-        if provenance.builder.inodes != actual.executable().inodes() as u64
+        if inodes != actual.executable().inodes() as u64
             || actual.image_sha384() != &announcement.offer.backing().sha384
             || actual.byte_len() != announcement.offer.backing().byte_len
             || decode::<48>(actual.executable().spec_sha384())? != self.expected_spec
@@ -685,9 +718,34 @@ impl ReceiverOwner {
             inodes: actual.executable().inodes() as u64,
         });
         self.pending_view = Some(view);
-        self.provenance = Some(provenance);
+        self.provenance = provenance;
         self.phase = Phase::SendValidated;
         Ok(ReceiverProgress::Advanced)
+    }
+    fn check_provenance(
+        &self,
+        announcement: &CustodyAnnouncement,
+        bytes: &[u8],
+    ) -> Result<(Option<PreparationProvenance>, u64), ReceiverError> {
+        #[cfg(feature = "protected-export-gcp-snp")]
+        if let Some(rootfs) = &self.measured_rootfs {
+            rootfs
+                .verify_provenance(announcement, bytes)
+                .map_err(|_| ReceiverError::BindingMismatch)?;
+            return Ok((None, rootfs.inodes()));
+        }
+        let provenance = PreparationProvenance::decode(bytes, self.limits.provenance_bytes)
+            .map_err(ReceiverError::Protocol)?;
+        provenance
+            .validate_for(announcement)
+            .map_err(ReceiverError::Protocol)?;
+        if decode::<32>(&provenance.manifest_sha256)? != self.expected_manifest
+            || decode::<48>(&provenance.signature.policy_sha384)? != self.expected_policy
+        {
+            return Err(ReceiverError::BindingMismatch);
+        }
+        let inodes = provenance.builder.inodes;
+        Ok((Some(provenance), inodes))
     }
     fn receive_commit_or_retry(
         &mut self,
@@ -750,7 +808,7 @@ impl ReceiverOwner {
             view: self.pending_view.take().ok_or(ReceiverError::Unavailable)?,
             admission: self.admission.take().ok_or(ReceiverError::Unavailable)?,
             spec: self.spec.take().ok_or(ReceiverError::Unavailable)?,
-            provenance: self.provenance.take().ok_or(ReceiverError::Unavailable)?,
+            provenance: self.provenance.take(),
             record: commit.record.clone(),
             #[cfg(feature = "protected-export")]
             public_evidence,
@@ -860,18 +918,24 @@ pub struct PreparedRootfsLease {
     view: ReceivedMountedView,
     admission: VerifiedReceiverAdmission,
     spec: BoundEffectiveSpec,
-    provenance: PreparationProvenance,
+    provenance: Option<PreparationProvenance>,
     record: PreparationRecord,
     #[cfg(feature = "protected-export")]
     public_evidence: ReceiverEvidence,
     _permit: ReceiverPermit,
 }
 impl PreparedRootfsLease {
+    #[cfg(feature = "protected-export-gcp-snp")]
+    pub(crate) fn snp_authorization(&self) -> Option<&execution_proof_contract::Signed<
+        execution_proof_contract::admission::snp::Authorization,
+    >> {
+        self.admission.snp_authorization()
+    }
     pub fn record(&self) -> &PreparationRecord {
         &self.record
     }
-    pub fn provenance(&self) -> &PreparationProvenance {
-        &self.provenance
+    pub fn provenance(&self) -> Option<&PreparationProvenance> {
+        self.provenance.as_ref()
     }
     pub fn view_summary(&self) -> &ReceivedRootfsSummary {
         self.view.summary()
@@ -905,7 +969,7 @@ pub(crate) struct PreparedExecutionLease {
     view: image_rs::preparation::received_view::ExecutionView,
     admission: VerifiedReceiverAdmission,
     spec: BoundEffectiveSpec,
-    _provenance: PreparationProvenance,
+    _provenance: Option<PreparationProvenance>,
     record: PreparationRecord,
     #[cfg(feature = "protected-export")]
     public_evidence: ReceiverEvidence,
@@ -931,8 +995,8 @@ impl PreparedExecutionLease {
         &self.public_evidence
     }
     #[cfg(feature = "protected-export")]
-    pub(crate) fn provenance(&self) -> &PreparationProvenance {
-        &self._provenance
+    pub(crate) fn provenance(&self) -> Option<&PreparationProvenance> {
+        self._provenance.as_ref()
     }
 }
 

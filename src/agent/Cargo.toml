@@ -84,7 +84,8 @@ vsock-exporter.workspace = true
 pathrs.workspace = true
 execution-proof-handoff = { path = "../../../execution-proof-prototype/handoff", optional = true }
 execution-proof-contract = { path = "../../../execution-proof-prototype/contract", optional = true }
-attester = { path = "../../../guest-components-prepared-dev/attestation-agent/attester", default-features = false, features = ["execution-quote-tdx"], optional = true }
+ring = { version = "0.17", optional = true }
+attester = { path = "../../../guest-components-prepared-dev/attestation-agent/attester", default-features = false, optional = true }
 image-rs = { package = "image-rs-preparation", path = "../../../guest-components-prepared-dev/image-rs/preparation-core", default-features = false, features = ["launch-preparation-receive"], optional = true }
 
 # Initdata
@@ -114,9 +115,10 @@ exec-observer = ["rustjail/exec-observer"]
 final-task = ["rootfs-custody", "exec-observer", "rustjail/final-task", "image-rs/launch-preparation-execution"]
 final-task-native = ["final-task", "dep:execution-proof-contract"]
 protected-export = ["final-task"]
-protected-export-tdx = ["protected-export", "dep:attester"]
+protected-export-tdx = ["protected-export", "attester/execution-quote-tdx"]
 protected-export-gcp-native = ["final-task-native", "protected-export-gcp-tdx"]
-protected-export-gcp-tdx = ["protected-export", "dep:execution-proof-contract", "dep:attester"]
+protected-export-gcp-tdx = ["protected-export", "dep:execution-proof-contract", "attester/execution-quote-tdx"]
+protected-export-gcp-snp = ["final-task", "dep:execution-proof-contract", "dep:ring", "attester/execution-quote-gcp-snp", "execution-proof-handoff/gcp-startup"]
 gcp-proof-startup = ["protected-export-gcp-tdx", "execution-proof-handoff/gcp-startup"]
 gcp-task-controller = ["dep:execution-proof-contract", "dep:image-rs"]
 protected-export-native = ["final-task-native", "protected-export-tdx"]

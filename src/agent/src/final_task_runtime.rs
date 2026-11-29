@@ -80,7 +80,12 @@ struct Registry {
     tasks: HashMap<String, State>,
     generation: u64,
 }
+#[cfg(feature = "protected-export-gcp-snp")]
+type SnpReceiptGate = tokio::sync::watch::Sender<Option<execution_proof_contract::ValidityWindow>>;
+
 struct Inner {
+    #[cfg(feature = "protected-export-gcp-snp")]
+    snp_gate: Option<SnpReceiptGate>,
     state: Mutex<Registry>,
     capacity: usize,
     #[cfg(feature = "protected-export")]
@@ -120,6 +125,8 @@ impl FinalTaskRuntime {
         );
         Ok(Self {
             inner: Arc::new(Inner {
+                #[cfg(feature = "protected-export-gcp-snp")]
+                snp_gate: None,
                 state: Mutex::new(Registry {
                     tasks: HashMap::new(),
                     generation: 0,
@@ -156,12 +163,59 @@ impl FinalTaskRuntime {
             .gcp_exporter = Some(exporter);
         Ok((runtime, owner))
     }
+    /// A single staged lease and an Authority receipt are required for SNP startup.
+    #[cfg(feature = "protected-export-gcp-snp")]
+    pub fn with_snp_protected_export() -> Result<Self> {
+        let mut runtime = Self::new(1)?;
+        Arc::get_mut(&mut runtime.inner)
+            .expect("new private runtime")
+            .snp_gate = Some(tokio::sync::watch::channel(None).0);
+        Ok(runtime)
+    }
+
+    #[cfg(feature = "protected-export-gcp-snp")]
+    pub(crate) fn snp_gate(&self) -> Option<&SnpReceiptGate> {
+        self.inner.snp_gate.as_ref()
+    }
+
+    #[cfg(all(feature = "protected-export-gcp-snp", feature = "gcp-proof-startup"))]
+    pub(crate) async fn finish_snp_create(&self, cid: &str, timeout_ns: i64) -> Result<()> {
+        let Some(gate) = self.snp_gate() else {
+            return Ok(());
+        };
+        let attempt = self.attempt(cid)?;
+        let guard = scopeguard::guard(attempt, |attempt| attempt.cancel());
+        let mut gate = gate.subscribe();
+        let mut budget = Duration::from_secs(60);
+        if timeout_ns > 0 {
+            budget = budget.min(Duration::from_nanos(timeout_ns as u64));
+        }
+        let validity = tokio::select! {
+            result = tokio::time::timeout(budget, gate.wait_for(Option::is_some)) => result??.clone().ok_or_else(|| anyhow!("missing SNP receipt"))?,
+            _ = guard.wait_cleaned() => bail!("SNP task ended during Create"),
+        };
+        validity.check_at(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        )?;
+        ensure!(
+            guard.snapshot().failure.is_none() && !guard.snapshot().terminal,
+            "SNP task ended during Create"
+        );
+        drop(scopeguard::ScopeGuard::into_inner(guard));
+        Ok(())
+    }
+
     #[cfg(feature = "protected-export-gcp-tdx")]
     /// Local constructor check only; it does not authenticate the boot profile
     /// or qualify producer isolation.
     pub fn validate_gcp_proof_service(&self) -> Result<()> {
+        let selected = self.inner.gcp_exporter.is_some();
+        #[cfg(feature = "protected-export-gcp-snp")]
+        let selected = selected ^ self.inner.snp_gate.is_some();
         ensure!(
-            self.inner.gcp_exporter.is_some() && self.inner.exporter.is_none(),
+            selected && self.inner.exporter.is_none(),
             "GCP proof service requires its dedicated exporter"
         );
         let registry = self
@@ -349,6 +403,18 @@ impl FinalTaskRuntime {
             let Some(State::Active(task)) = registry.tasks.get_mut(cid) else {
                 bail!("final task is not created");
             };
+            #[cfg(feature = "protected-export-gcp-snp")]
+            if let Some(gate) = self.snp_gate() {
+                let receipt = gate.borrow();
+                receipt
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("SNP receipt pending"))?
+                    .check_at(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .as_secs(),
+                    )?;
+            }
             ensure!(!task.starting, "final task start is one-use");
             task.starting = true;
             (
@@ -422,7 +488,7 @@ impl FinalTaskRuntime {
             .captured_record(cid)?
             .map(|record| record.canonical_bytes().to_vec()))
     }
-    fn captured_record(&self, cid: &str) -> Result<Option<Arc<CapturedRecord>>> {
+    pub(crate) fn captured_record(&self, cid: &str) -> Result<Option<Arc<CapturedRecord>>> {
         let registry = self
             .inner
             .state
@@ -751,6 +817,47 @@ mod tests {
         assert!(runtime.record("app").unwrap().is_none());
     }
 
+    #[cfg(all(feature = "protected-export-gcp-snp", feature = "gcp-proof-startup"))]
+    #[tokio::test]
+    async fn pending_receipt_rejects_start_and_cancelled_create_stops_task() {
+        let (mut runtime, _stdin) = FinalTaskRuntime::output_fixture("app");
+        Arc::get_mut(&mut runtime.inner).unwrap().snp_gate =
+            Some(tokio::sync::watch::channel(None).0);
+        let attempt = runtime.attempt("app").unwrap();
+        attempt.arm_fixture();
+        assert!(runtime
+            .start_with_deadline("app", None)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("receipt pending"));
+        assert!(!attempt.snapshot().observed);
+        let mut create = Box::pin(runtime.finish_snp_create("app", 0));
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut create)
+            .await
+            .is_err());
+        drop(create);
+        assert_eq!(runtime.wait("app").await.unwrap(), 128 + libc::SIGKILL);
+        assert!(runtime.record("app").unwrap().is_none());
+    }
+
+    #[cfg(all(feature = "protected-export-gcp-snp", feature = "gcp-proof-startup"))]
+    #[tokio::test]
+    async fn expired_snp_receipt_never_authorizes_create_or_start() {
+        let (mut runtime, _stdin) = FinalTaskRuntime::output_fixture("app");
+        Arc::get_mut(&mut runtime.inner).unwrap().snp_gate = Some(
+            tokio::sync::watch::channel(Some(execution_proof_contract::ValidityWindow {
+                not_before: 1,
+                expires: 2,
+            }))
+            .0,
+        );
+        runtime.attempt("app").unwrap().arm_fixture();
+        assert!(runtime.start_with_deadline("app", None).await.is_err());
+        assert!(runtime.finish_snp_create("app", 0).await.is_err());
+        assert_eq!(runtime.wait("app").await.unwrap(), 128 + libc::SIGKILL);
+        assert!(runtime.record("app").unwrap().is_none());
+    }
     #[test]
     fn absent_trusted_lease_and_invalid_capacity_never_spawn() {
         assert!(FinalTaskRuntime::new(0).is_err());

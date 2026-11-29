@@ -14,6 +14,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[cfg(feature = "protected-export-gcp-snp")]
+#[path = "snp_recorder.rs"]
+pub mod snp_recorder;
+
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +71,8 @@ enum ProofOwner {
 }
 #[cfg(feature = "final-task")]
 pub(crate) struct CapturedRecord {
+    #[cfg(feature = "protected-export-gcp-snp")]
+    snp: Option<snp_recorder::SignedStop>,
     bytes: Vec<u8>,
     #[cfg(feature = "protected-export-gcp-tdx")]
     gcp_captured_at: Instant,
@@ -82,6 +88,8 @@ impl CapturedRecord {
     #[cfg(all(test, feature = "protected-export-gcp-tdx"))]
     pub(crate) fn gcp_export_fixture(bytes: Vec<u8>, at: Instant) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "protected-export-gcp-snp")]
+            snp: None,
             bytes,
             gcp_captured_at: at,
             export: None,
@@ -104,6 +112,8 @@ impl CapturedRecord {
         export: Arc<crate::protected_export::CapturedExport>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "protected-export-gcp-snp")]
+            snp: None,
             bytes,
             #[cfg(feature = "protected-export-gcp-tdx")]
             gcp_captured_at: Instant::now(),
@@ -113,6 +123,8 @@ impl CapturedRecord {
 }
 #[cfg(feature = "final-task")]
 struct ProofState {
+    #[cfg(feature = "protected-export-gcp-snp")]
+    snp: Option<snp_recorder::ArmedRecorder>,
     owner: Option<ProofOwner>,
     record: Option<Arc<CapturedRecord>>,
 }
@@ -535,6 +547,8 @@ impl Observer {
             pidfd,
             state,
             proof: Some(Mutex::new(ProofState {
+                #[cfg(feature = "protected-export-gcp-snp")]
+                snp: None,
                 owner: Some(owner),
                 record: None,
             })),
@@ -594,13 +608,18 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
         .lock()
         .map_err(|_| anyhow!("final task capture state poisoned"))?;
     ensure!(state.record.is_none(), "final task already captured");
+    #[cfg(feature = "protected-export-gcp-snp")]
+    let recorder = state.snp.take();
     let Some(ProofOwner::Bound(bound)) = state.owner.as_mut() else {
         bail!("final task binding unavailable");
     };
     let mut nonce = [0u8; 32];
     use std::io::Read;
     std::fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-    let bytes = bound.execution_record(witness, nonce)?.encode()?;
+    let record = bound.execution_record(witness, nonce)?;
+    #[cfg(feature = "protected-export-gcp-snp")]
+    let snp = recorder.map(|r| r.sign(record, &entry.task)).transpose()?;
+    let bytes = record.encode()?;
     ensure!(
         started.elapsed() < Duration::from_secs(1),
         "local capture deadline exceeded"
@@ -608,6 +627,8 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
     #[cfg(feature = "protected-export")]
     let export = bound.take_export();
     let record = Arc::new(CapturedRecord {
+        #[cfg(feature = "protected-export-gcp-snp")]
+        snp,
         bytes,
         #[cfg(feature = "protected-export-gcp-tdx")]
         gcp_captured_at: Instant::now(),
@@ -653,6 +674,8 @@ impl Attempt {
             pidfd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
             state: watch::channel(Snapshot::default()).0,
             proof: Some(Mutex::new(ProofState {
+                #[cfg(feature = "protected-export-gcp-snp")]
+                snp: None,
                 owner: None,
                 record: None,
             })),
@@ -1077,6 +1100,8 @@ mod tests {
             pidfd: std::fs::File::open("/dev/null").unwrap().into(),
             state,
             proof: Some(Mutex::new(ProofState {
+                #[cfg(feature = "protected-export-gcp-snp")]
+                snp: None,
                 owner: None,
                 record: None,
             })),

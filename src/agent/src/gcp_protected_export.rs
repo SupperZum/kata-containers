@@ -298,6 +298,7 @@ impl GcpProtectedExporter {
                     .map_err(|_| ExportError::TooLarge)?,
                 provenance: lease
                     .provenance()
+                    .ok_or(ExportError::Unavailable)?
                     .encode(MAX_PROVENANCE_BYTES)
                     .map_err(|_| ExportError::TooLarge)?,
                 announcement: evidence.announcement.clone(),

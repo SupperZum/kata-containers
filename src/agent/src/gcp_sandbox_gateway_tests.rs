@@ -62,7 +62,7 @@ impl Fixture {
         let directory = tempfile::tempdir().unwrap();
         let address = format!("unix://{}", directory.path().join("gateway.sock").display());
         let (mut server, gateway) = if exit_barrier {
-            bind_with_exit_barrier(&address)
+            bind_with_exit_barrier(&address, false)
         } else {
             bind(&address)
         }
@@ -639,7 +639,7 @@ async fn qualification_go_client_matches_gateway_wire_and_waits_for_ack() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("gateway.sock");
     let address = format!("unix://{}", socket.display());
-    let (server, mut gateway) = bind_with_exit_barrier(&address).unwrap();
+    let (server, mut gateway) = bind_with_exit_barrier(&address, false).unwrap();
     let mut agent = agent_ttrpc_async::create_agent_service(gateway.state.clone());
     agent.retain(|name, _| name == AGENT_SERVICE);
     let methods = &mut agent.get_mut(AGENT_SERVICE).unwrap().methods;

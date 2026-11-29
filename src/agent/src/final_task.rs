@@ -178,6 +178,17 @@ pub(crate) struct BoundFinalTask {
     captured: Option<ExecutionRecord>,
 }
 impl BoundFinalTask {
+    #[cfg(feature = "protected-export-gcp-snp")]
+    pub(crate) fn matches_snp_launch(
+        &self,
+        intent: &execution_proof_contract::bootstrap::TenantIntent,
+    ) -> bool {
+        let binding = self.plan.lease.admission().binding();
+        binding.selected_manifest_sha256 == intent.selected_manifest_sha256
+            && self.plan.lease.record().candidate_spec_sha384 == intent.effective_launch_sha384
+            && binding.container_role == intent.container_role
+    }
+
     #[cfg(feature = "protected-export")]
     pub(crate) fn take_export(&mut self) -> Option<Arc<crate::protected_export::CapturedExport>> {
         self.plan.export.take()

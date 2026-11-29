@@ -337,7 +337,7 @@ impl protocols::agent_ttrpc_async::AgentService for GcpAgentService {
     }
     async fn create_container(
         &self,
-        _: &TtrpcContext,
+        _ctx: &TtrpcContext,
         request: protocols::agent::CreateContainerRequest,
     ) -> ttrpc::Result<Empty> {
         known(&request.special_fields)?;
@@ -362,6 +362,11 @@ impl protocols::agent_ttrpc_async::AgentService for GcpAgentService {
             .ok_or_else(|| status(ttrpc::Code::INVALID_ARGUMENT, "GCP task spec missing"))?;
         self.runtime
             .create_gcp_protocol(&request.container_id, &spec, &self.observer)
+            .map_err(operation)?;
+        #[cfg(feature = "protected-export-gcp-snp")]
+        self.runtime
+            .finish_snp_create(&request.container_id, _ctx.timeout_nano)
+            .await
             .map_err(operation)?;
         Ok(Empty::new())
     }

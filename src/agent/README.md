@@ -163,3 +163,14 @@ results in:
 ```bash
 {"msg":"announce","level":"INFO","subsystem":"root","version":"0.1.0","pid":"214","source":"agent","name":"kata-agent","config":"AgentConfig { debug_console: true, dev_mode: false, log_level: Debug, hotplug_timeout: 10s, debug_console_vport: 0, log_vport: 0, container_pipe_size: 0, server_addr: "vsock://-1:1024", passfd_listener_port: 0, unified_cgroup_hierarchy: false, tracing: false, supports_seccomp: true }","agent-version":"3.3.0-alpha0"}
 ```
+
+## GCP SNP execution recorder
+
+With `protected-export-gcp-snp`, the trusted lifecycle owner calls `FinalTaskRuntime::snp_bootstrap` after Create has registered and armed the prepared task. Supply the verified tenant intent, signed Authority challenge, independently configured trust, recipient public-key commitment and Google AK intermediate. The recorder checks the manifest and effective launch digest against the held lease and generates a fresh Ed25519 key in the parent after the child is created.
+
+Send the public bootstrap capture to the Authority and pass its signed receipt to `PendingRecorder::accept` before Start. The observer consumes the private key at the kernel exec stop after checking the task and executable. Following capture, `FinalTaskRuntime::snp_execution` collects the hardware evidence for that signed record outside the stop. Callers performing async work should run hardware collection on a blocking worker. An attempt without a captured exec cannot export a signed execution record. [Recorder API](src/snp_recorder.rs)
+
+
+Build the dedicated Kata binary with `gcp-proof-startup,protected-export-gcp-snp`. The preparation owner selects `--gcp-snp` with a sealed launch capsule. Both peers authenticate the read-only producer inventory and its `/onb17/policy/gcp-snp-role.json` leaf. This leaf selects the SNP profile, tenant verification key, and admission policy digest. The Authority and tenant signatures bind the attempt to the manifest and effective workload spec.
+
+The sandbox gateway forwards the validated application request over private ttRPC. Create waits for the Authority receipt. Start checks that receipt before releasing the prepared task. After rootfs custody finalizes, the preparation owner receives the bootstrap on the same channel, delivers the signed receipt, and receives a sealed execution pack or an `Unproven` result. Stdin, stdout, and WaitProcess continue to address the registered task until removal.

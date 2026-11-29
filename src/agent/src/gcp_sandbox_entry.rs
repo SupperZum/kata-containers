@@ -37,17 +37,25 @@ pub(super) fn entrypoint() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(serve(&mut channel))
+    #[cfg(feature = "protected-export-gcp-snp")]
+    let snp = embedded.config().snp_role_policy_sha384.is_some();
+    #[cfg(feature = "protected-export-gcp-snp")]
+    if snp {
+        execution_proof_handoff::gcp_snp_startup::RolePolicy::load(&embedded)?;
+    }
+    #[cfg(not(feature = "protected-export-gcp-snp"))]
+    let snp = false;
+    runtime.block_on(serve(&mut channel, snp))
 }
 
-async fn serve(channel: &mut StartupBoundChannel) -> Result<()> {
+async fn serve(channel: &mut StartupBoundChannel, snp: bool) -> Result<()> {
     let parent = gcp_startup::private_socket_parent(SOCKET)?;
     let address = format!("unix://{SOCKET}");
-    let (mut server, mut gateway) = gcp_sandbox_gateway::bind_with_exit_barrier(&address)?;
+    let (mut server, mut gateway) = gcp_sandbox_gateway::bind_with_exit_barrier(&address, snp)?;
     let name = std::ffi::CStr::from_bytes_with_nul(b"kata-sandbox.sock\0")?;
     gcp_startup::private_socket_permissions(&parent, name, 0o660)?;
     server.start().await?;
-    let result = run(&mut gateway, channel).await;
+    let result = run(&mut gateway, channel, snp).await;
     server.stop_listen().await;
     let tasks = gateway.shutdown().await;
     let transport = server.shutdown().await;
@@ -60,6 +68,7 @@ async fn serve(channel: &mut StartupBoundChannel) -> Result<()> {
 async fn run(
     gateway: &mut gcp_sandbox_gateway::GatewayControl,
     channel: &mut StartupBoundChannel,
+    snp: bool,
 ) -> Result<()> {
     let expiry = Instant::now() + ROLE_TIMEOUT;
     send(channel, ChildEvent::Ready, expiry).await?;
@@ -89,7 +98,16 @@ async fn run(
     let bytes = startup::read_sealed_public(&file, MAX_SPEC_BYTES)?;
     // The preparation owner authenticated the signed plan and this exact hash
     // before sending the descriptor over the startup-bound private channel.
-    let spec = gcp_startup::parse_effective_spec(&bytes, &gcp_startup::hash(&bytes))?;
+    let parser = gcp_startup::parse_effective_spec;
+    #[cfg(feature = "protected-export-gcp-snp")]
+    let parser = if snp {
+        gcp_startup::snp::parse_spec
+    } else {
+        parser
+    };
+    #[cfg(not(feature = "protected-export-gcp-snp"))]
+    let _ = snp;
+    let spec = parser(&bytes, &gcp_startup::hash(&bytes))?;
     gateway.bind(&container_id, &image_ref, &spec)?;
     send(channel, ChildEvent::Bound, expiry).await?;
 

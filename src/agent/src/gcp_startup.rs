@@ -150,18 +150,26 @@ fn receiver_limits() -> ReceiverLimits {
 }
 
 pub(super) fn parse_effective_spec(bytes: &[u8], sha384: &str) -> Result<BoundEffectiveSpec> {
+    parse_spec_with_syscalls(bytes, sha384, startup::WORKLOAD_SYSCALLS.as_ref())
+}
+
+fn parse_spec_with_syscalls(
+    bytes: &[u8],
+    sha384: &str,
+    syscalls: &[&str],
+) -> Result<BoundEffectiveSpec> {
     BoundEffectiveSpec::parse(
         bytes,
         sha384,
         &EffectiveSpecPolicy {
             uid: startup::WORKLOAD_UID,
             gid: startup::WORKLOAD_GID,
-            seccomp_syscalls: startup::WORKLOAD_SYSCALLS
-                .iter()
-                .map(|name| (*name).into())
-                .collect(),
+            seccomp_syscalls: syscalls.iter().map(|name| (*name).into()).collect(),
         },
-        GCP_SPEC_LIMITS,
+        image_rs::preparation::launch_spec::EffectiveSpecLimits {
+            syscalls: syscalls.len(),
+            ..GCP_SPEC_LIMITS
+        },
     )
     .context("validate signed effective spec")
 }
@@ -199,18 +207,8 @@ async fn run(loaded: LoadedRole, channel: StartupBoundChannel) -> Result<()> {
         &loaded.plan().effective_spec_sha384,
     )?;
     let factory = ReceiverFactory::new(1)?;
-    let mut receiver = factory.begin_gcp(channel, admission(&loaded), spec, receiver_limits())?;
-    // This owner is retained across synchronous parsing/mount calls. Cancellation
-    // is cooperative; the external preparation owner retains a physical timeout.
-    let lease = loop {
-        ensure!(Instant::now() < deadline, "role deadline");
-        if receiver.advance(&|| Instant::now() >= deadline)? == ReceiverProgress::Finalized {
-            break receiver.take_lease()?;
-        }
-        tokio::time::sleep(POLL).await;
-    };
-    let mut channel = receiver.take_completed_channel()?;
-    drop(receiver);
+    let receiver = factory.begin_gcp(channel, admission(&loaded), spec, receiver_limits())?;
+    let (lease, mut channel) = finalize_custody(receiver, deadline).await?;
     let (tasks, export_owner) = FinalTaskRuntime::with_gcp_protected_export(
         1,
         GcpExportConfig {
@@ -236,6 +234,25 @@ async fn run(loaded: LoadedRole, channel: StartupBoundChannel) -> Result<()> {
     export_cleanup?;
     Ok(())
 }
+async fn finalize_custody(
+    mut receiver: crate::rootfs_custody::ReceiverOwner,
+    deadline: Instant,
+) -> Result<(
+    crate::rootfs_custody::PreparedRootfsLease,
+    StartupBoundChannel,
+)> {
+    // This owner is retained across synchronous parsing/mount calls. Cancellation
+    // is cooperative; the external preparation owner retains a physical timeout.
+    let lease = loop {
+        ensure!(Instant::now() < deadline, "role deadline");
+        if receiver.advance(&|| Instant::now() >= deadline)? == ReceiverProgress::Finalized {
+            break receiver.take_lease()?;
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    let channel = receiver.take_completed_channel()?;
+    Ok((lease, channel))
+}
 async fn serve(
     loaded: &LoadedRole,
     tasks: &FinalTaskRuntime,
@@ -244,19 +261,32 @@ async fn serve(
     channel: &mut StartupBoundChannel,
     deadline: Instant,
 ) -> Result<()> {
+    serve_role(
+        loaded.sandbox_gateway_enabled(),
+        tasks,
+        observer,
+        cid,
+        publish_until_stop(loaded, tasks, cid, channel, deadline),
+    )
+    .await
+}
+
+async fn serve_role(
+    sandbox_gateway: bool,
+    tasks: &FinalTaskRuntime,
+    observer: &OwnedObserver,
+    cid: &str,
+    publication: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
     let socket_parent = private_socket_parent(KATA_SOCKET)?;
     let address = format!("unix://{KATA_SOCKET}");
     let mut server =
         crate::gcp_rpc::start_gcp_proof(&address, observer.observer.clone(), tasks.clone())?;
-    let mode = if loaded.sandbox_gateway_enabled() {
-        0o600
-    } else {
-        0o660
-    };
+    let mode = if sandbox_gateway { 0o600 } else { 0o660 };
     let name = std::ffi::CStr::from_bytes_with_nul(b"kata-agent.sock\0")?;
     private_socket_permissions(&socket_parent, name, mode)?;
     server.start().await?;
-    let result = publish_until_stop(loaded, tasks, cid, channel, deadline).await;
+    let result = publication.await;
     let deadline = observer.begin_shutdown().into();
     let cleanup = tokio::time::timeout_at(deadline, async {
         server.stop_listen().await;
@@ -407,7 +437,8 @@ async fn publish_until_stop(
                         ExportStatus::Exhausted(
                             crate::protected_export::ExportError::ReportCleanup(error),
                         ) => {
-                            let code = startup::ReportCleanupCode::from_class(error.public_class())?;
+                            let code =
+                                startup::ReportCleanupCode::from_class(error.public_class())?;
                             PublicationKind::ReportCleanup(code)
                         }
                         _ => PublicationKind::Unproven,
@@ -632,3 +663,7 @@ mod tests {
         assert!(owner.owner.is_none() && owner.reaper.is_none());
     }
 }
+
+#[cfg(feature = "protected-export-gcp-snp")]
+#[path = "gcp_snp_role.rs"]
+pub(super) mod snp;

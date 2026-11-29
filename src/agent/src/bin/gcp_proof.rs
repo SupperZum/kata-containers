@@ -29,6 +29,8 @@ fn main() -> std::process::ExitCode {
         .as_deref()
         .and_then(|arg| arg.to_str())
     {
+        #[cfg(feature = "protected-export-gcp-snp")]
+        Some(execution_proof_handoff::gcp_snp_startup::ARGUMENT) => gcp_startup::snp::entrypoint(),
         Some(execution_proof_handoff::sandbox_gateway::ARGUMENT) => gcp_sandbox_entry::entrypoint(),
         Some(gcp_sandbox_entry::PAUSE_ARGUMENT) => gcp_sandbox_entry::pause_entrypoint(),
         _ => gcp_startup::entrypoint(),

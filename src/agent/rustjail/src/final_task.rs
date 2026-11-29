@@ -216,9 +216,11 @@ impl PreparedExec {
             || libc::fchdir(self.root.as_raw_fd()) != 0
             || libc::chroot(b".\0".as_ptr().cast::<libc::c_char>()) != 0
             || libc::fchdir(self.cwd.as_raw_fd()) != 0
-            || libc::setgroups(0, ptr::null()) != 0
-            || libc::setresgid(self.gid, self.gid, self.gid) != 0
-            || libc::setresuid(self.uid, self.uid, self.uid) != 0
+            // The raw clone3 child is single-threaded. The libc credential
+            // wrappers can wait on thread state inherited from its parent.
+            || libc::syscall(libc::SYS_setgroups, 0, ptr::null::<libc::gid_t>()) != 0
+            || libc::syscall(libc::SYS_setresgid, self.gid, self.gid, self.gid) != 0
+            || libc::syscall(libc::SYS_setresuid, self.uid, self.uid, self.uid) != 0
             || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
         {
             fail();

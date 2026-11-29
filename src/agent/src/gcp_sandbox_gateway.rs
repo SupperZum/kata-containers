@@ -118,6 +118,7 @@ enum AppExit {
 }
 
 struct Gateway {
+    backend_create_time: Duration,
     state: Mutex<State>,
     closed: watch::Sender<bool>,
     aborted: watch::Sender<bool>,
@@ -131,21 +132,27 @@ struct Gateway {
 
 #[cfg(any(test, feature = "protected-export-gcp-native"))]
 pub(super) fn bind(address: &str) -> Result<(Server, GatewayControl)> {
-    bind_inner(address, None)
+    bind_inner(address, None, BACKEND_TIME)
 }
 
-pub(super) fn bind_with_exit_barrier(address: &str) -> Result<(Server, GatewayControl)> {
-    bind_inner(address, Some(watch::channel(AppExit::Held).0))
+pub(super) fn bind_with_exit_barrier(address: &str, snp: bool) -> Result<(Server, GatewayControl)> {
+    bind_inner(
+        address,
+        Some(watch::channel(AppExit::Held).0),
+        if snp { CREATE_TIME } else { BACKEND_TIME },
+    )
 }
 
 fn bind_inner(
     address: &str,
     app_exit: Option<watch::Sender<AppExit>>,
+    backend_create_time: Duration,
 ) -> Result<(Server, GatewayControl)> {
     let (candidate_tx, candidates) = mpsc::channel(1);
     let (closed, _) = watch::channel(false);
     let (aborted, _) = watch::channel(false);
     let gateway = Arc::new(Gateway {
+        backend_create_time,
         state: Mutex::new(State::default()),
         closed,
         aborted,
@@ -1023,7 +1030,10 @@ impl AgentService for Gateway {
             self.ensure_open().map_err(rejected)?;
             activation
                 .backend
-                .create_container(backend_context(BACKEND_TIME), &activation.request)
+                .create_container(
+                    backend_context(self.backend_create_time),
+                    &activation.request,
+                )
                 .await?;
             self.mark_created(&activation.request.container_id)
                 .map_err(rejected)?;
