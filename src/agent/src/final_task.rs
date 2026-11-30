@@ -178,6 +178,24 @@ pub(crate) struct BoundFinalTask {
     captured: Option<ExecutionRecord>,
 }
 impl BoundFinalTask {
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    pub(crate) fn matches_azure_snp_intent(
+        &self,
+        intent: &execution_proof_contract::bootstrap::TenantIntent,
+    ) -> bool {
+        let binding = self.plan.lease.admission().binding();
+        binding.authority == intent.authority
+            && binding.tenant == intent.tenant
+            && binding.workload_id == intent.workload_id
+            && binding.attempt_id == intent.attempt_id
+            && binding.container_role == intent.container_role
+            && binding.profile_sha384 == intent.profile_sha384
+            && binding.launch_policy_sha384 == intent.launch_policy_sha384
+            && binding.image_policy_sha384 == intent.image_policy_sha384
+            && binding.selected_manifest_sha256 == intent.selected_manifest_sha256
+            && self.plan.lease.record().candidate_spec_sha384 == intent.effective_launch_sha384
+    }
+
     #[cfg(feature = "protected-export-gcp-snp")]
     pub(crate) fn matches_snp_launch(
         &self,

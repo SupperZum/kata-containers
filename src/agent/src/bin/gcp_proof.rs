@@ -24,11 +24,13 @@ pub mod protected_export;
 pub mod rootfs_custody;
 
 fn main() -> std::process::ExitCode {
-    let result = match std::env::args_os()
-        .nth(1)
-        .as_deref()
-        .and_then(|arg| arg.to_str())
-    {
+    let mode = std::env::args_os().nth(1);
+    let mode = mode.as_deref().and_then(|arg| arg.to_str());
+    let result = match mode {
+        #[cfg(feature = "azure-snp-proof-startup")]
+        Some(execution_proof_handoff::azure_snp_startup::ARGUMENT) => {
+            gcp_startup::azure_snp::entrypoint()
+        }
         #[cfg(feature = "protected-export-gcp-snp")]
         Some(execution_proof_handoff::gcp_snp_startup::ARGUMENT) => gcp_startup::snp::entrypoint(),
         Some(execution_proof_handoff::sandbox_gateway::ARGUMENT) => gcp_sandbox_entry::entrypoint(),
@@ -38,6 +40,11 @@ fn main() -> std::process::ExitCode {
     if result.is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
+        #[cfg(feature = "azure-snp-proof-startup")]
+        if mode == Some(execution_proof_handoff::azure_snp_startup::ARGUMENT) {
+            eprintln!("Azure SNP proof role startup or lifecycle rejected");
+            return std::process::ExitCode::FAILURE;
+        }
         eprintln!("GCP proof role startup or lifecycle rejected");
         std::process::ExitCode::FAILURE
     }

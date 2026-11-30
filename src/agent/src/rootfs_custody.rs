@@ -157,7 +157,12 @@ impl ReceiverFactory {
         spec: BoundEffectiveSpec,
         limits: ReceiverLimits,
     ) -> Result<ReceiverOwner, ReceiverError> {
-        self.begin_with_config(channel, AdmissionConfiguration::Legacy(configuration), spec, limits)
+        self.begin_with_config(
+            channel,
+            AdmissionConfiguration::Legacy(configuration),
+            spec,
+            limits,
+        )
     }
 
     fn begin_with_config(
@@ -196,7 +201,10 @@ impl ReceiverFactory {
             announcement: None,
             origin: None,
             provenance: None,
-            #[cfg(feature = "protected-export-gcp-snp")]
+            #[cfg(any(
+                feature = "protected-export-gcp-snp",
+                feature = "azure-snp-proof-startup"
+            ))]
             measured_rootfs: None,
             pending_view: None,
             validated: None,
@@ -234,6 +242,20 @@ impl ReceiverFactory {
         owner.measured_rootfs = Some(rootfs);
         Ok(owner)
     }
+    #[cfg(feature = "azure-snp-proof-startup")]
+    pub(crate) fn begin_azure_snp(
+        &self,
+        channel: StartupBoundChannel,
+        configuration: GuestAdmissionConfig,
+        spec: BoundEffectiveSpec,
+        limits: ReceiverLimits,
+        rootfs: execution_proof_handoff::gcp_snp_startup::MeasuredRootfs,
+    ) -> Result<ReceiverOwner, ReceiverError> {
+        let mut owner = self.begin(channel, configuration, spec, limits)?;
+        owner.measured_rootfs = Some(rootfs);
+        Ok(owner)
+    }
+
     #[cfg(feature = "protected-export-gcp-tdx")]
     pub fn begin_gcp(
         &self,
@@ -281,7 +303,10 @@ impl ReceiverFactory {
             announcement: None,
             origin: None,
             provenance: None,
-            #[cfg(feature = "protected-export-gcp-snp")]
+            #[cfg(any(
+                feature = "protected-export-gcp-snp",
+                feature = "azure-snp-proof-startup"
+            ))]
             measured_rootfs: None,
             pending_view: None,
             validated: None,
@@ -344,7 +369,9 @@ enum AdmissionConfiguration {
     Gcp(execution_proof_handoff::admission::gcp::GcpGuestAdmissionConfig),
 }
 impl AdmissionConfiguration {
-    fn binding(&self) -> Result<(&execution_proof_handoff::admission::LaunchBinding, String), ReceiverError> {
+    fn binding(
+        &self,
+    ) -> Result<(&execution_proof_handoff::admission::LaunchBinding, String), ReceiverError> {
         let grant = match self {
             Self::Legacy(config) => &config.expected_grant,
             #[cfg(feature = "protected-export-gcp-tdx")]
@@ -352,7 +379,9 @@ impl AdmissionConfiguration {
             #[cfg(feature = "protected-export-gcp-snp")]
             Self::Snp(config) => return Ok((config.binding(), config.permit_sha384().into())),
         };
-        let digest = grant.digest_sha384().map_err(|_| ReceiverError::InvalidConfiguration)?;
+        let digest = grant
+            .digest_sha384()
+            .map_err(|_| ReceiverError::InvalidConfiguration)?;
         Ok((&grant.binding, digest))
     }
 
@@ -365,9 +394,9 @@ impl AdmissionConfiguration {
                 config, enrollment,
             )?)),
             #[cfg(feature = "protected-export-gcp-snp")]
-            Self::Snp(config) => Ok(AdmissionVerifier::Legacy(ReceiverAdmissionVerifier::new_snp(
-                config, enrollment,
-            )?)),
+            Self::Snp(config) => Ok(AdmissionVerifier::Legacy(
+                ReceiverAdmissionVerifier::new_snp(config, enrollment)?,
+            )),
             #[cfg(feature = "protected-export-gcp-tdx")]
             Self::Gcp(config) => Ok(AdmissionVerifier::Gcp(
                 execution_proof_handoff::admission::GcpReceiverAdmissionVerifier::new(
@@ -419,7 +448,10 @@ pub struct ReceiverOwner {
     announcement: Option<CustodyAnnouncement>,
     origin: Option<OwnedFd>,
     provenance: Option<PreparationProvenance>,
-    #[cfg(feature = "protected-export-gcp-snp")]
+    #[cfg(any(
+        feature = "protected-export-gcp-snp",
+        feature = "azure-snp-proof-startup"
+    ))]
     measured_rootfs: Option<execution_proof_handoff::gcp_snp_startup::MeasuredRootfs>,
     pending_view: Option<ReceivedMountedView>,
     validated: Option<ValidatedReceipt>,
@@ -727,7 +759,10 @@ impl ReceiverOwner {
         announcement: &CustodyAnnouncement,
         bytes: &[u8],
     ) -> Result<(Option<PreparationProvenance>, u64), ReceiverError> {
-        #[cfg(feature = "protected-export-gcp-snp")]
+        #[cfg(any(
+            feature = "protected-export-gcp-snp",
+            feature = "azure-snp-proof-startup"
+        ))]
         if let Some(rootfs) = &self.measured_rootfs {
             rootfs
                 .verify_provenance(announcement, bytes)
@@ -926,9 +961,11 @@ pub struct PreparedRootfsLease {
 }
 impl PreparedRootfsLease {
     #[cfg(feature = "protected-export-gcp-snp")]
-    pub(crate) fn snp_authorization(&self) -> Option<&execution_proof_contract::Signed<
-        execution_proof_contract::admission::snp::Authorization,
-    >> {
+    pub(crate) fn snp_authorization(
+        &self,
+    ) -> Option<
+        &execution_proof_contract::Signed<execution_proof_contract::admission::snp::Authorization>,
+    > {
         self.admission.snp_authorization()
     }
     pub fn record(&self) -> &PreparationRecord {

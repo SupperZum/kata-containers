@@ -280,6 +280,13 @@ async fn serve_role(
 ) -> Result<()> {
     let socket_parent = private_socket_parent(KATA_SOCKET)?;
     let address = format!("unix://{KATA_SOCKET}");
+    #[cfg(feature = "azure-snp-proof-startup")]
+    let mut server = if tasks.azure_snp_bootstrap_enabled() {
+        crate::gcp_rpc::start_azure_proof(&address, observer.observer.clone(), tasks.clone())?
+    } else {
+        crate::gcp_rpc::start_gcp_proof(&address, observer.observer.clone(), tasks.clone())?
+    };
+    #[cfg(not(feature = "azure-snp-proof-startup"))]
     let mut server =
         crate::gcp_rpc::start_gcp_proof(&address, observer.observer.clone(), tasks.clone())?;
     let mode = if sandbox_gateway { 0o600 } else { 0o660 };
@@ -667,3 +674,7 @@ mod tests {
 #[cfg(feature = "protected-export-gcp-snp")]
 #[path = "gcp_snp_role.rs"]
 pub(super) mod snp;
+
+#[cfg(feature = "azure-snp-proof-startup")]
+#[path = "azure_snp_role.rs"]
+pub mod azure_snp;

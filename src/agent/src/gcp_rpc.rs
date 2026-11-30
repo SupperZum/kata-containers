@@ -363,6 +363,11 @@ impl protocols::agent_ttrpc_async::AgentService for GcpAgentService {
         self.runtime
             .create_gcp_protocol(&request.container_id, &spec, &self.observer)
             .map_err(operation)?;
+        #[cfg(feature = "azure-snp-proof-startup")]
+        self.runtime
+            .finish_azure_snp_create(&request.container_id, _ctx.timeout_nano)
+            .await
+            .map_err(operation)?;
         #[cfg(feature = "protected-export-gcp-snp")]
         self.runtime
             .finish_snp_create(&request.container_id, _ctx.timeout_nano)
@@ -527,6 +532,24 @@ pub(crate) fn start_gcp_proof(
     runtime: crate::final_task_runtime::FinalTaskRuntime,
 ) -> Result<ttrpc::r#async::Server> {
     runtime.validate_gcp_proof_service()?;
+    start_task_service(address, observer, runtime)
+}
+
+#[cfg(feature = "azure-snp-proof-startup")]
+pub(crate) fn start_azure_proof(
+    address: &str,
+    observer: crate::exec_observer::Observer,
+    runtime: crate::final_task_runtime::FinalTaskRuntime,
+) -> Result<ttrpc::r#async::Server> {
+    runtime.validate_azure_proof_service()?;
+    start_task_service(address, observer, runtime)
+}
+
+fn start_task_service(
+    address: &str,
+    observer: crate::exec_observer::Observer,
+    runtime: crate::final_task_runtime::FinalTaskRuntime,
+) -> Result<ttrpc::r#async::Server> {
     let handshake = Arc::new(GcpHandshake::new());
     let service = protocols::agent_ttrpc_async::create_agent_service(Arc::new(GcpAgentService {
         runtime,
@@ -984,4 +1007,49 @@ mod tests {
             .unwrap()
             .unwrap();
     }
+}
+
+#[cfg(all(test, feature = "azure-snp-proof-startup"))]
+#[tokio::test]
+async fn azure_snp_ttrpc_cannot_start_before_receipt_or_after_remove() {
+    use crate::{exec_observer::Observer, final_task_runtime::FinalTaskRuntime};
+    use protocols::{
+        agent::{CreateSandboxRequest, RemoveContainerRequest, StartContainerRequest},
+        agent_ttrpc_async::AgentServiceClient,
+    };
+    let (runtime, _input) = FinalTaskRuntime::with_azure_snp_bootstrap()
+        .unwrap()
+        .with_output_fixture("app");
+    runtime.attempt("app").unwrap().arm_fixture();
+    let (observer, owner) = Observer::start(1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let address = format!("unix://{}", tmp.path().join("agent.sock").display());
+    let mut server = start_task_service(&address, observer.clone(), runtime.clone()).unwrap();
+    server.start().await.unwrap();
+    let client = AgentServiceClient::new(ttrpc::r#async::Client::connect(&address).await.unwrap());
+    let ctx = || ttrpc::context::with_timeout(2_000_000_000);
+    let sandbox = CreateSandboxRequest {
+        sandbox_id: "azure-test".into(),
+        ..Default::default()
+    };
+    client.create_sandbox(ctx(), &sandbox).await.unwrap();
+    client.create_sandbox(ctx(), &sandbox).await.unwrap();
+    let start = StartContainerRequest {
+        container_id: "app".into(),
+        ..Default::default()
+    };
+    assert!(client.start_container(ctx(), &start).await.is_err());
+    assert!(client.start_container(ctx(), &start).await.is_err());
+    assert!(!runtime.snapshot("app").unwrap().observed);
+    let remove = RemoveContainerRequest {
+        container_id: "app".into(),
+        ..Default::default()
+    };
+    client.remove_container(ctx(), &remove).await.unwrap();
+    assert!(client.start_container(ctx(), &start).await.is_err());
+    assert!(runtime.record("app").unwrap().is_none());
+    drop(client);
+    server.shutdown().await.unwrap();
+    drop(observer);
+    drop(owner);
 }

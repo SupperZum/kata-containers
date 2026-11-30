@@ -14,6 +14,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+#[cfg(feature = "protected-bootstrap-azure-snp")]
+#[path = "azure_snp_recorder.rs"]
+pub mod azure_snp_recorder;
+
 #[cfg(feature = "protected-export-gcp-snp")]
 #[path = "snp_recorder.rs"]
 pub mod snp_recorder;
@@ -71,6 +75,8 @@ enum ProofOwner {
 }
 #[cfg(feature = "final-task")]
 pub(crate) struct CapturedRecord {
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    azure_snp: Option<azure_snp_recorder::SignedStop>,
     #[cfg(feature = "protected-export-gcp-snp")]
     snp: Option<snp_recorder::SignedStop>,
     bytes: Vec<u8>,
@@ -88,6 +94,8 @@ impl CapturedRecord {
     #[cfg(all(test, feature = "protected-export-gcp-tdx"))]
     pub(crate) fn gcp_export_fixture(bytes: Vec<u8>, at: Instant) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "protected-bootstrap-azure-snp")]
+            azure_snp: None,
             #[cfg(feature = "protected-export-gcp-snp")]
             snp: None,
             bytes,
@@ -112,6 +120,8 @@ impl CapturedRecord {
         export: Arc<crate::protected_export::CapturedExport>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(feature = "protected-bootstrap-azure-snp")]
+            azure_snp: None,
             #[cfg(feature = "protected-export-gcp-snp")]
             snp: None,
             bytes,
@@ -123,6 +133,8 @@ impl CapturedRecord {
 }
 #[cfg(feature = "final-task")]
 struct ProofState {
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    azure_snp: Arc<tokio::sync::OnceCell<azure_snp_recorder::Recorder>>,
     #[cfg(feature = "protected-export-gcp-snp")]
     snp: Option<snp_recorder::ArmedRecorder>,
     owner: Option<ProofOwner>,
@@ -547,6 +559,8 @@ impl Observer {
             pidfd,
             state,
             proof: Some(Mutex::new(ProofState {
+                #[cfg(feature = "protected-bootstrap-azure-snp")]
+                azure_snp: Arc::new(tokio::sync::OnceCell::new()),
                 #[cfg(feature = "protected-export-gcp-snp")]
                 snp: None,
                 owner: Some(owner),
@@ -610,6 +624,8 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
     ensure!(state.record.is_none(), "final task already captured");
     #[cfg(feature = "protected-export-gcp-snp")]
     let recorder = state.snp.take();
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    let azure_recorder = state.azure_snp.clone();
     let Some(ProofOwner::Bound(bound)) = state.owner.as_mut() else {
         bail!("final task binding unavailable");
     };
@@ -619,6 +635,11 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
     let record = bound.execution_record(witness, nonce)?;
     #[cfg(feature = "protected-export-gcp-snp")]
     let snp = recorder.map(|r| r.sign(record, &entry.task)).transpose()?;
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    let azure_snp = azure_recorder
+        .get()
+        .map(|recorder| recorder.sign(record))
+        .transpose()?;
     let bytes = record.encode()?;
     ensure!(
         started.elapsed() < Duration::from_secs(1),
@@ -627,6 +648,8 @@ fn capture_final(entry: &Entry, witness: KernelExecStop) -> Result<()> {
     #[cfg(feature = "protected-export")]
     let export = bound.take_export();
     let record = Arc::new(CapturedRecord {
+        #[cfg(feature = "protected-bootstrap-azure-snp")]
+        azure_snp,
         #[cfg(feature = "protected-export-gcp-snp")]
         snp,
         bytes,
@@ -674,6 +697,8 @@ impl Attempt {
             pidfd: unsafe { OwnedFd::from_raw_fd(fd as i32) },
             state: watch::channel(Snapshot::default()).0,
             proof: Some(Mutex::new(ProofState {
+                #[cfg(feature = "protected-bootstrap-azure-snp")]
+                azure_snp: Arc::new(tokio::sync::OnceCell::new()),
                 #[cfg(feature = "protected-export-gcp-snp")]
                 snp: None,
                 owner: None,
@@ -1100,6 +1125,8 @@ mod tests {
             pidfd: std::fs::File::open("/dev/null").unwrap().into(),
             state,
             proof: Some(Mutex::new(ProofState {
+                #[cfg(feature = "protected-bootstrap-azure-snp")]
+                azure_snp: Arc::new(tokio::sync::OnceCell::new()),
                 #[cfg(feature = "protected-export-gcp-snp")]
                 snp: None,
                 owner: None,

@@ -8,6 +8,8 @@ use crate::{
     final_task::{process_start_ticks, FinalLaunchPlan},
     rootfs_custody::PreparedRootfsLease,
 };
+#[cfg(feature = "protected-bootstrap-azure-snp")]
+use anyhow::Context;
 use anyhow::{anyhow, bail, ensure, Result};
 use oci_spec::runtime as oci;
 use rustjail::final_task::{ExecInputs, PreparedExec, ReleaseGate};
@@ -84,6 +86,8 @@ struct Registry {
 type SnpReceiptGate = tokio::sync::watch::Sender<Option<execution_proof_contract::ValidityWindow>>;
 
 struct Inner {
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    azure_snp_bootstrap: bool,
     #[cfg(feature = "protected-export-gcp-snp")]
     snp_gate: Option<SnpReceiptGate>,
     state: Mutex<Registry>,
@@ -125,6 +129,8 @@ impl FinalTaskRuntime {
         );
         Ok(Self {
             inner: Arc::new(Inner {
+                #[cfg(feature = "protected-bootstrap-azure-snp")]
+                azure_snp_bootstrap: false,
                 #[cfg(feature = "protected-export-gcp-snp")]
                 snp_gate: None,
                 state: Mutex::new(Registry {
@@ -139,6 +145,21 @@ impl FinalTaskRuntime {
             }),
         })
     }
+    /// Create an Azure SNP runtime whose child is held until registration is accepted.
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    pub fn with_azure_snp_bootstrap() -> Result<Self> {
+        let mut runtime = Self::new(1)?;
+        Arc::get_mut(&mut runtime.inner)
+            .context("new final task runtime unexpectedly shared")?
+            .azure_snp_bootstrap = true;
+        Ok(runtime)
+    }
+
+    #[cfg(feature = "protected-bootstrap-azure-snp")]
+    pub(crate) fn azure_snp_bootstrap_enabled(&self) -> bool {
+        self.inner.azure_snp_bootstrap
+    }
+
     #[cfg(feature = "protected-export")]
     pub fn with_protected_export(
         capacity: usize,
@@ -207,6 +228,32 @@ impl FinalTaskRuntime {
         Ok(())
     }
 
+    #[cfg(feature = "azure-snp-proof-startup")]
+    pub(crate) fn validate_azure_proof_service(&self) -> Result<()> {
+        ensure!(
+            self.azure_snp_bootstrap_enabled(),
+            "Azure SNP recorder required"
+        );
+        self.validate_staged_task()
+    }
+
+    #[cfg(feature = "azure-snp-proof-startup")]
+    pub(crate) async fn finish_azure_snp_create(&self, cid: &str, timeout_ns: i64) -> Result<()> {
+        if !self.azure_snp_bootstrap_enabled() {
+            return Ok(());
+        }
+        let attempt = self.attempt(cid)?;
+        let guard = scopeguard::guard(attempt, |attempt| attempt.cancel());
+        let budget = if timeout_ns > 0 {
+            Duration::from_secs(60).min(Duration::from_nanos(timeout_ns as u64))
+        } else {
+            Duration::from_secs(60)
+        };
+        tokio::time::timeout(budget, guard.wait_azure_snp_ready()).await??;
+        drop(scopeguard::ScopeGuard::into_inner(guard));
+        Ok(())
+    }
+
     #[cfg(feature = "protected-export-gcp-tdx")]
     /// Local constructor check only; it does not authenticate the boot profile
     /// or qualify producer isolation.
@@ -218,6 +265,11 @@ impl FinalTaskRuntime {
             selected && self.inner.exporter.is_none(),
             "GCP proof service requires its dedicated exporter"
         );
+        self.validate_staged_task()
+    }
+
+    #[cfg(feature = "protected-export-gcp-tdx")]
+    fn validate_staged_task(&self) -> Result<()> {
         let registry = self
             .inner
             .state
@@ -415,16 +467,34 @@ impl FinalTaskRuntime {
                             .as_secs(),
                     )?;
             }
+            #[cfg(feature = "protected-bootstrap-azure-snp")]
+            if self.azure_snp_bootstrap_enabled() {
+                task.attempt.check_azure_snp_ready(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs(),
+                )?;
+            }
             ensure!(!task.starting, "final task start is one-use");
+            let release = task
+                .release
+                .take()
+                .ok_or_else(|| anyhow!("final task already released"))?;
             task.starting = true;
-            (
-                task.attempt.clone(),
-                task.release
-                    .take()
-                    .ok_or_else(|| anyhow!("final task already released"))?,
-            )
+            (task.attempt.clone(), release)
         };
-        start_attempt(&attempt, deadline, || release.release()).await
+        start_attempt(&attempt, deadline, || {
+            #[cfg(feature = "protected-bootstrap-azure-snp")]
+            if self.azure_snp_bootstrap_enabled() {
+                attempt.check_azure_snp_ready(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_secs(),
+                )?;
+            }
+            release.release()
+        })
+        .await
     }
     pub(crate) fn attempt(&self, cid: &str) -> Result<Arc<Attempt>> {
         let registry = self
@@ -764,6 +834,10 @@ fn pipe() -> Result<(OwnedFd, OwnedFd)> {
 #[cfg(all(test, feature = "gcp-proof-startup"))]
 impl FinalTaskRuntime {
     pub(crate) fn output_fixture(cid: &str) -> (Self, tokio::process::ChildStdin) {
+        Self::new(1).unwrap().with_output_fixture(cid)
+    }
+
+    pub(crate) fn with_output_fixture(self, cid: &str) -> (Self, tokio::process::ChildStdin) {
         let (stdout, output) = pipe().unwrap();
         let (stderr, error) = pipe().unwrap();
         let mut child = tokio::process::Command::new("/bin/sh")
@@ -778,8 +852,7 @@ impl FinalTaskRuntime {
             .spawn()
             .unwrap();
         let input = child.stdin.take().unwrap();
-        let runtime = Self::new(1).unwrap();
-        runtime.inner.state.lock().unwrap().tasks.insert(
+        self.inner.state.lock().unwrap().tasks.insert(
             cid.into(),
             State::Active(Running {
                 attempt: Arc::new(Attempt::output_fixture(cid, child)),
@@ -792,7 +865,7 @@ impl FinalTaskRuntime {
                 },
             }),
         );
-        (runtime, input)
+        (self, input)
     }
 }
 
@@ -858,6 +931,35 @@ mod tests {
         assert_eq!(runtime.wait("app").await.unwrap(), 128 + libc::SIGKILL);
         assert!(runtime.record("app").unwrap().is_none());
     }
+    #[cfg(feature = "azure-snp-proof-startup")]
+    #[tokio::test]
+    async fn azure_create_timeout_or_cancellation_while_waiting_for_receipt_reaps_the_task() {
+        for cancel in [false, true] {
+            let (runtime, _input) = FinalTaskRuntime::with_azure_snp_bootstrap()
+                .unwrap()
+                .with_output_fixture("app");
+            let attempt = runtime.attempt("app").unwrap();
+            attempt.arm_fixture();
+            let create = runtime.finish_azure_snp_create("app", if cancel { 0 } else { 1 });
+            if cancel {
+                let mut create = Box::pin(create);
+                assert!(tokio::time::timeout(Duration::from_millis(10), &mut create)
+                    .await
+                    .is_err());
+                drop(create);
+            } else {
+                assert!(create.await.is_err());
+            }
+            let exit = tokio::time::timeout(Duration::from_secs(2), runtime.wait("app"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(exit, 128 + libc::SIGKILL);
+            assert!(runtime.record("app").unwrap().is_none());
+            assert!(runtime.start_with_deadline("app", None).await.is_err());
+        }
+    }
+
     #[test]
     fn absent_trusted_lease_and_invalid_capacity_never_spawn() {
         assert!(FinalTaskRuntime::new(0).is_err());
